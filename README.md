@@ -215,3 +215,7 @@ The process explicitly exits after stdout flush so an abandoned Playwright
 transport cannot keep it alive after safe release. The existing daily watcher
 counts recovered teardown separately and alerts on unresolved teardown without
 calling already-completed reminder work a missed intake.
+
+## Browsers on the Mac mini (Jesse, 2026-12-05)
+
+Jesse's browser is `/Users/alexmercer/Desktop/Google Chrome.app` (normal Chrome, his Google account). Jesse and the six Claude agents share it. Anything Jesse must see, approve or take over happens there, through Claude in Chrome after list_connected_browsers + a probe-tab check shows it's his (never trust the "Browser N" name); maximize the window before proceeding. Never `open -a "Google Chrome"` (goes to /Applications), never a test Chrome, never the agents' or a job's Chrome for his work. Automation Chromes run hidden in their own profiles and never appear in his dock: scheduled jobs here launch their browser headless, and a visible (headed) browser is only for a person debugging at the Mac. No job may launch the Desktop Chrome binary. Full rule: `~/.blt-council/TEAM.md`, Browser section.
