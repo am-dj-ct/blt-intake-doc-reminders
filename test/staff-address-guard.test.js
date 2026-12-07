@@ -14,6 +14,7 @@ function stubTenant(real, lookupStatus) {
     const u = String(url);
     if (u.includes('/oauth2/v2.0/token')) return new Response(JSON.stringify({ access_token: 'eyJsynthetic.token.value' }), { status: 200 });
     if (init.method === 'POST') { calls.sends += 1; return new Response(null, { status: 202 }); }
+    if (/\/users\/[^?]+\?\$select=id/.test(u)) return new Response('{}', { status: real.some((a) => u.includes(encodeURIComponent(a))) ? 200 : 404 });
     if (u.includes('/users?$filter=')) {
       calls.lookups += 1;
       if (lookupStatus) return new Response('{}', { status: lookupStatus });
@@ -43,4 +44,5 @@ test('intake-doc sender sends to a real mailbox and sends anyway when the lookup
   calls = stubTenant([], 503);
   await sendEmail(mail(['gigi@balancedlivingtherapy.com']));
   assert.equal(calls.sends, 1);
+  assert.ok(calls.lookups >= 1);
 });
