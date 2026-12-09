@@ -231,8 +231,11 @@ while an intake was waiting for documents, which the watcher counts as bad.
 polling every 15 s (`LOCK_WAIT_POLL_MS`). Each poll is a full pass of the same
 pre-work path, so the account is re-resolved and the broker's skip-if-busy
 admission is asked again immediately before every attempt. A held lock is never
-broken, shared or taken over, and nothing opens a browser, logs in, reads the
-ledger or sends mail until a pass returns a held session. Only
+broken, shared or taken over. A busy answer returns before any browser starts,
+so nothing touches TherapyNotes while the holder has the account; the pass that
+wins the lock launches and logs in as before, and the ledger and every email
+still start only after the session is open. The bound is on a monotonic clock
+and no new attempt starts once it has passed. Only
 `lock_busy`, `lock_busy_pending_owner`, `takeover_mutex_busy` and
 `lock_busy_after_takeover` wait; a reservation, cooldown or any other refusal
 skips at once as before. If the holder outlasts the wait the run is the same

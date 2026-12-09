@@ -236,6 +236,36 @@ test("a holder that never lets go ends in the same clean skip after the bounded 
   assert.match(busySkipLine(result), /^\[skip\] TN account busy \(skip-if-busy lock, reason=lock_busy, holder=synthetic\.long-holder, waited=240s\)/);
 });
 
+test("a timer that resumes long after the bound starts no further admission", async (t) => {
+  quietLog(t);
+  let now = 5_000;
+  const sleeps = [];
+  // The first poll sleeps, but the host only resumes it 5 minutes later.
+  const deps = { now: () => now, sleep: async (ms) => { sleeps.push(ms); now += 300_000; } };
+  const lane = harness({ busySequence: busyFor(1) });
+  const result = await openTnSession({}, { ...lane.deps, ...deps });
+  assert.equal(result.skip, true);
+  assert.equal(result.reason, "lock_busy");
+  assert.equal(result.waitedMs, 300_000);
+  assert.deepEqual(sleeps, [LOCK_WAIT_POLL_MS]);
+  assert.equal(lane.events.filter((e) => e.startsWith("acquire:")).length, 1);
+  assert.equal(lane.events.some((e) => e.startsWith("launch:")), false);
+});
+
+test("the wait is measured on a monotonic clock: a wall-clock step back cannot stretch it", async (t) => {
+  quietLog(t);
+  const realNow = Date.now;
+  let stepped = 0;
+  // Every real sleep also moves the wall clock back an hour.
+  t.mock.method(Date, "now", () => realNow() - stepped);
+  const sleep = async (ms) => { stepped += 3_600_000; await new Promise((resolve) => setTimeout(resolve, ms)); };
+  const lane = harness({ busySequence: busyFor(200) });
+  const result = await openTnSession({}, { ...lane.deps, sleep, lockWaitMaxMs: 60, lockWaitPollMs: 20 });
+  assert.equal(result.skip, true);
+  assert.ok(lane.events.filter((e) => e.startsWith("acquire:")).length <= 6);
+  assert.ok(result.waitedMs < 5_000);
+});
+
 test("only a live holder waits: reservations, cooldowns and every other refusal skip at once", async (t) => {
   quietLog(t);
   for (const reason of ["account_reserved", "cooldown_active", "intent_marker_present", "kill_unconfirmed", "owner_write_lost_race", "lost_race_after_settle:x", "lock_wait_timeout", "busy"]) {

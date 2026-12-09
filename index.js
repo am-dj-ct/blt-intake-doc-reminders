@@ -248,10 +248,14 @@ async function openTnSession(opts = {}, deps = {}) {
   // loaded once above; each pass re-resolves and re-acquires through the same
   // pre-work path, so the cooldown and intent-marker checks run immediately
   // before every acquisition, never against a decision made minutes earlier.
-  // Nothing in this loop touches TherapyNotes, the ledger or any email: those
-  // all start only after a pass returns a held session.
+  // A busy answer returns before any browser is launched, so while the holder
+  // has the account this loop touches nothing at TherapyNotes. The pass that
+  // does win the lock goes on to launch and log in exactly as before, and the
+  // ledger and every email still start only after openTnSession returns.
+  // The bound is measured on a monotonic clock: a wall-clock step (NTP, sleep
+  // and wake) must neither stretch nor cut the wait.
   const sleep = deps.sleep || ((ms) => new Promise((resolve) => setTimeout(resolve, ms)));
-  const clock = deps.now || Date.now;
+  const clock = deps.now || (() => performance.now());
   const maxWaitMs = deps.lockWaitMaxMs ?? LOCK_WAIT_MAX_MS;
   const pollMs = deps.lockWaitPollMs ?? LOCK_WAIT_POLL_MS;
   const waitStartedAt = clock();
@@ -264,6 +268,9 @@ async function openTnSession(opts = {}, deps = {}) {
       console.log(`[wait] TN account busy (reason=${result.reason}${result.holder ? `, holder=${result.holder}` : ''}) — waiting up to ${Math.round(maxWaitMs / 1000)}s for it to free.`);
     }
     await sleep(pollMs);
+    // A starved host can resume a timer long after it was due. Past the bound,
+    // start no further admission: keep the last busy answer.
+    if (clock() - waitStartedAt > maxWaitMs) break;
     result = await openWithRetries();
   }
   if (!announced) return result;
