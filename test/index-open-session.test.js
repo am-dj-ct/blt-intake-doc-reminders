@@ -2,7 +2,7 @@
 
 const assert = require("node:assert/strict");
 const test = require("node:test");
-const { openTnSession, isTransientPreWorkTimeout } = require("../index");
+const { openTnSession, isTransientPreWorkTimeout, busySkipLine, LOCK_WAIT_MAX_MS, LOCK_WAIT_POLL_MS } = require("../index");
 
 function preworkError(account, outcome = "confirmed_rejection") {
   const error = new Error(`synthetic ${outcome}`);
@@ -61,7 +61,7 @@ function canonicalFailover(events) {
   };
 }
 
-function harness({ accounts = ["blta"], acquireFailures = [], loginFailures = [], launchFailures = [], identityFailure, identityFailures = [], busy = false, cleanupConfirmed = true, cleanupSafeToClose = false } = {}) {
+function harness({ accounts = ["blta"], acquireFailures = [], loginFailures = [], launchFailures = [], identityFailure, identityFailures = [], busy = false, busySequence = [], cleanupConfirmed = true, cleanupSafeToClose = false } = {}) {
   const events = [];
   let resolution = 0;
   const broker = canonicalFailover(events);
@@ -85,6 +85,8 @@ function harness({ accounts = ["blta"], acquireFailures = [], loginFailures = []
     acquireSession: async ({ account, browserProfileDir, recoverStaleEnvelope }) => {
       events.push(`acquire:${account}:${browserProfileDir}`);
       if (busy) return { ok: false, reason: "busy" };
+      const busyNow = busySequence.shift();
+      if (busyNow) return { ok: false, reason: busyNow.reason, ...(busyNow.holder ? { holder: { jobName: busyNow.holder, pid: 1 } } : {}) };
       const failure = acquireFailures.shift();
       if (failure) throw failure;
       if (recoverStaleEnvelope) events.push(`quarantine:${browserProfileDir}`);
@@ -172,6 +174,155 @@ test("busy is a clean skip and never resolves or launches a second account", asy
   assert.equal(lane.resolutions(), 1);
   assert.equal(lane.events.some((event) => event.startsWith("launch:")), false);
   assert.equal(lane.events.some((event) => event.startsWith("owner-check:") || event.startsWith("secure:")), false);
+});
+
+// A fake clock whose sleep advances it, so a four-minute wait runs instantly.
+function fakeClock() {
+  let t = 1_000_000;
+  const sleeps = [];
+  return {
+    sleeps,
+    deps: { now: () => t, sleep: async (ms) => { sleeps.push(ms); t += ms; } },
+  };
+}
+
+function quietLog(t) {
+  const lines = [];
+  t.mock.method(console, "log", (...args) => { lines.push(args.join(" ")); });
+  return lines;
+}
+
+const busyFor = (count, holder = "synthetic.near-term") => Array.from({ length: count }, () => ({ reason: "lock_busy", holder }));
+
+test("a live holder is waited out in short polls, then the same account opens once", async (t) => {
+  const logged = quietLog(t);
+  const clock = fakeClock();
+  const lane = harness({ busySequence: busyFor(3) });
+  const opened = await openTnSession({}, { ...lane.deps, ...clock.deps });
+  assert.equal(opened.skip, false);
+  assert.equal(opened.account, "blta");
+  assert.deepEqual(clock.sleeps, [LOCK_WAIT_POLL_MS, LOCK_WAIT_POLL_MS, LOCK_WAIT_POLL_MS]);
+  // Four admissions, each preceded by its own fresh resolution; one launch, after the last.
+  assert.equal(lane.resolutions(), 4);
+  assert.equal(lane.events.filter((e) => e.startsWith("acquire:")).length, 4);
+  assert.equal(lane.events.filter((e) => e.startsWith("launch:")).length, 1);
+  const lastAcquire = lane.events.map((e, i) => (e.startsWith("acquire:") ? i : -1)).filter((i) => i >= 0).pop();
+  assert.ok(lane.events.findIndex((e) => e.startsWith("launch:")) > lastAcquire);
+  assert.equal(lane.events.filter((e) => e.startsWith("login:")).length, 1);
+  assert.deepEqual(logged, [
+    "[wait] TN account busy (reason=lock_busy, holder=synthetic.near-term) — waiting up to 240s for it to free.",
+    "[wait] got the TN account after 45s.",
+  ]);
+  await opened.release();
+});
+
+test("waiting never launches, logs in, or touches a lock while the holder is alive", async (t) => {
+  quietLog(t);
+  const clock = fakeClock();
+  const lane = harness({ busySequence: busyFor(60) });
+  const result = await openTnSession({}, { ...lane.deps, ...clock.deps });
+  assert.equal(result.skip, true);
+  assert.equal(lane.events.some((e) => /^(launch|login|identity|secure|owner-check|cleanup|quarantine)/.test(e)), false);
+});
+
+test("a holder that never lets go ends in the same clean skip after the bounded wait", async (t) => {
+  quietLog(t);
+  const clock = fakeClock();
+  const lane = harness({ busySequence: busyFor(60, "synthetic.long-holder") });
+  const result = await openTnSession({}, { ...lane.deps, ...clock.deps });
+  assert.deepEqual(result, { skip: true, reason: "lock_busy", holder: "synthetic.long-holder", waitedMs: LOCK_WAIT_MAX_MS });
+  assert.equal(clock.sleeps.reduce((a, b) => a + b, 0), LOCK_WAIT_MAX_MS);
+  assert.equal(lane.events.filter((e) => e.startsWith("acquire:")).length, LOCK_WAIT_MAX_MS / LOCK_WAIT_POLL_MS + 1);
+  assert.match(busySkipLine(result), /^\[skip\] TN account busy \(skip-if-busy lock, reason=lock_busy, holder=synthetic\.long-holder, waited=240s\)/);
+});
+
+test("a timer that resumes long after the bound starts no further admission", async (t) => {
+  quietLog(t);
+  let now = 5_000;
+  const sleeps = [];
+  // The first poll sleeps, but the host only resumes it 5 minutes later.
+  const deps = { now: () => now, sleep: async (ms) => { sleeps.push(ms); now += 300_000; } };
+  const lane = harness({ busySequence: busyFor(1) });
+  const result = await openTnSession({}, { ...lane.deps, ...deps });
+  assert.equal(result.skip, true);
+  assert.equal(result.reason, "lock_busy");
+  assert.equal(result.waitedMs, 300_000);
+  assert.deepEqual(sleeps, [LOCK_WAIT_POLL_MS]);
+  assert.equal(lane.events.filter((e) => e.startsWith("acquire:")).length, 1);
+  assert.equal(lane.events.some((e) => e.startsWith("launch:")), false);
+});
+
+test("the wait is measured on a monotonic clock: a wall-clock step back cannot stretch it", async (t) => {
+  quietLog(t);
+  const realNow = Date.now;
+  let stepped = 0;
+  // Every real sleep also moves the wall clock back an hour.
+  t.mock.method(Date, "now", () => realNow() - stepped);
+  const sleep = async (ms) => { stepped += 3_600_000; await new Promise((resolve) => setTimeout(resolve, ms)); };
+  const lane = harness({ busySequence: busyFor(200) });
+  const result = await openTnSession({}, { ...lane.deps, sleep, lockWaitMaxMs: 60, lockWaitPollMs: 20 });
+  assert.equal(result.skip, true);
+  assert.ok(lane.events.filter((e) => e.startsWith("acquire:")).length <= 6);
+  assert.ok(result.waitedMs < 5_000);
+});
+
+test("only a live holder waits: reservations, cooldowns and every other refusal skip at once", async (t) => {
+  quietLog(t);
+  for (const reason of ["account_reserved", "cooldown_active", "intent_marker_present", "kill_unconfirmed", "owner_write_lost_race", "lost_race_after_settle:x", "lock_wait_timeout", "busy"]) {
+    const clock = fakeClock();
+    const lane = harness({ busySequence: [{ reason, holder: "synthetic.other" }] });
+    const result = await openTnSession({}, { ...lane.deps, ...clock.deps });
+    assert.deepEqual(result, { skip: true, reason, holder: "synthetic.other" }, reason);
+    assert.deepEqual(clock.sleeps, [], reason);
+    assert.equal(lane.resolutions(), 1, reason);
+  }
+});
+
+test("every pass re-resolves the account, so an account that went off-limits during the wait fails loudly", async (t) => {
+  quietLog(t);
+  const clock = fakeClock();
+  const lane = harness({ busySequence: busyFor(5) });
+  let calls = 0;
+  const inner = lane.deps.tnAccountSession.resolveAccount;
+  lane.deps.tnAccountSession.resolveAccount = async (args) => {
+    calls += 1;
+    if (calls === 3) throw Object.assign(new Error("synthetic cooldown armed during the wait"), { code: "tn_account_prework_unavailable" });
+    return inner(args);
+  };
+  await assert.rejects(() => openTnSession({}, { ...lane.deps, ...clock.deps }), /synthetic cooldown armed during the wait/);
+  assert.equal(lane.events.some((e) => e.startsWith("launch:")), false);
+  assert.equal(calls, 3);
+});
+
+test("a transient pre-work timeout after the wait still gets only its one retry", async (t) => {
+  quietLog(t);
+  const clock = fakeClock();
+  const lane = harness({ accounts: ["blta", "blta", "blta"], busySequence: busyFor(1), loginFailures: [undefined, loginStageTimeoutError(), loginStageTimeoutError()] });
+  await assert.rejects(() => openTnSession({}, { ...lane.deps, ...clock.deps }), /login timed out/);
+  assert.equal(lane.events.filter((e) => e.startsWith("launch:")).length, 2);
+});
+
+test("polling a busy account does not replenish a spent retry: no third browser attempt", async (t) => {
+  quietLog(t);
+  const clock = fakeClock();
+  // pass 1 busy; pass 2 opens, login times out, its one retry finds the account busy again;
+  // the next poll opens, login times out again, and that second timeout must propagate.
+  const lane = harness({
+    accounts: ["blta"],
+    busySequence: [{ reason: "lock_busy", holder: "synthetic.near-term" }, null, { reason: "lock_busy", holder: "synthetic.near-term" }, null],
+    loginFailures: [undefined, loginStageTimeoutError(), undefined, loginStageTimeoutError()],
+  });
+  await assert.rejects(() => openTnSession({}, { ...lane.deps, ...clock.deps }), /login timed out/);
+  assert.equal(lane.events.filter((e) => e.startsWith("launch:")).length, 2);
+  assert.equal(lane.events.filter((e) => e.startsWith("login:")).length, 2);
+});
+
+test("the busy skip line keeps the watcher's prefix and the old text when nothing waited", () => {
+  assert.equal(
+    busySkipLine({ skip: true, reason: "busy" }),
+    "[skip] TN account busy (skip-if-busy lock, reason=busy) — skipping this run cleanly; will retry next hourly pass.",
+  );
+  assert.equal(busySkipLine({ skip: true }), "[skip] TN account busy (skip-if-busy lock, reason=busy) — skipping this run cleanly; will retry next hourly pass.");
 });
 
 test("an envelope mismatch re-acquires the same account and quarantines the stale profile once", async () => {

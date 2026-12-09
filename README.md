@@ -216,6 +216,40 @@ transport cannot keep it alive after safe release. The existing daily watcher
 counts recovered teardown separately and alerts on unresolved teardown without
 calling already-completed reminder work a missed intake.
 
+## A busy TherapyNotes account waits, briefly (2026-12-08)
+
+The job runs on `blta` and its admission class stays `skip-if-busy` in
+`config/tn-account-registry.json`. From 2026-12-07 the near-term schedule
+refresh (`com.balancedlivingtherapy.pay-period-tn-schedule-near-term-refresh`,
+pay-period-tracker) also runs on `blta` while `blt2` is cooling, every five
+minutes on weekdays 08:00-17:55, so it starts on the same `:35` as this job and
+holds the account for about 51-66 s (88 s at most). Whoever starts first wins;
+the job lost 10 of 14 hourly runs on 12-07 and again on 12-08, each skipped
+while an intake was waiting for documents, which the watcher counts as bad.
+
+`openTnSession` now waits for a live holder: up to 4 minutes (`LOCK_WAIT_MAX_MS`),
+polling every 15 s (`LOCK_WAIT_POLL_MS`). Each poll is a full pass of the same
+pre-work path, so the account is re-resolved and the broker's skip-if-busy
+admission is asked again immediately before every attempt. A held lock is never
+broken, shared or taken over. A busy answer returns before any browser starts,
+so nothing touches TherapyNotes while the holder has the account; the pass that
+wins the lock launches and logs in as before, and the ledger and every email
+still start only after the session is open. The bound is on a monotonic clock
+and no new poll starts once it has passed. The one retry a failed attempt
+already had (launch timeout, transient login or identity timeout) is unchanged
+and is spent at most once per run, however many polls came before it. Only
+`lock_busy`, `lock_busy_pending_owner`, `takeover_mutex_busy` and
+`lock_busy_after_takeover` wait; a reservation, cooldown or any other refusal
+skips at once as before. If the holder outlasts the wait the run is the same
+clean skip, so the watcher still counts it.
+
+Log lines: `[wait] TN account busy (reason=..., holder=<job label>)` when a wait
+starts, `[wait] got the TN account after Ns.` when it ends in a run, and the
+unchanged `[skip] TN account busy (...)` line, now naming the `holder` job and
+`waited=` seconds, if it ends in a skip. The holder is a launchd job label, never
+client data. `scripts/watch-intake-doc.sh` is unchanged: a run that waited and
+finished is a clean run, a skip after the wait is a busy skip.
+
 ## Browsers on the Mac mini (Jesse, 2026-12-05)
 
 Jesse's browser is `/Users/alexmercer/Desktop/Google Chrome.app` (normal Chrome, his Google account). Jesse and the six Claude agents share it. Anything Jesse must see, approve or take over happens there, through Claude in Chrome after list_connected_browsers + a probe-tab check shows it's his (never trust the "Browser N" name); maximize the window before proceeding. Never `open -a "Google Chrome"` (goes to /Applications), never a test Chrome, never the agents' or a job's Chrome for his work. Automation Chromes run hidden in their own profiles and never appear in his dock: scheduled jobs here launch their browser headless, and a visible (headed) browser is only for a person debugging at the Mac. No job may launch the Desktop Chrome binary. Full rule: `~/.blt-council/TEAM.md`, Browser section.

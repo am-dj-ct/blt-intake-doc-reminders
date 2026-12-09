@@ -8,6 +8,7 @@ const path = require("node:path");
 const { spawnSync } = require("node:child_process");
 
 const SCRIPT = path.join(__dirname, "..", "scripts", "watch-intake-doc.sh");
+const { busySkipLine } = require("../index");
 
 // Synthetic run log: one header per hourly slot on 2026-09-28 (PDT = UTC-7).
 function runLog(outcomes) {
@@ -32,6 +33,10 @@ function runLog(outcomes) {
       return head + work + marker + endings[outcome];
     }
     if (outcome === "busy") return `${head}\n[skip] TN account busy (skip-if-busy lock, reason=busy) — skipping\n\nDone.\n`;
+    // The job's real skip line after a full wait, built by the job's own formatter.
+    if (outcome === "busy-after-wait") return `${head}[wait] TN account busy (reason=lock_busy, holder=synthetic.near-term) — waiting up to 240s for it to free.\n\n${busySkipLine({ skip: true, reason: "lock_busy", holder: "synthetic.near-term", waitedMs: 240000 })}\n\nDone.\n`;
+    // A run that waited, got the account, and finished its work normally.
+    if (outcome === "waited-ok") return `${head}[wait] TN account busy (reason=lock_busy, holder=synthetic.near-term) — waiting up to 240s for it to free.\n[wait] got the TN account after 45s.\nVirtual intakes in window: 0\n\nDone.\n`;
     if (outcome === "timeout") return `${head}[timeout] run exceeded 1800s; terminating its process group\n`;
     return `${head}FAILED: synthetic failure\n`;
   }).join("");
@@ -88,6 +93,23 @@ test("busy skips after a missing-docs run alert", () => {
   const r = watch({ ...allOk(), 9: "pending", 10: "busy", 11: "busy", 12: "busy", 13: "complete" });
   assert.equal(r.status, 1);
   assert.match(r.stderr, /3 of 14 hourly runs today failed, timed out, skipped while an intake was waiting, or never ran \(11 ok\)/);
+});
+
+test("a run that waited for the account and then finished counts as clean", () => {
+  const r = watch({ ...allOk(), 9: "waited-ok", 10: "waited-ok", 11: "waited-ok", 12: "waited-ok" });
+  assert.equal(r.status, 0);
+  assert.match(r.stdout, /14 of 14 hourly runs clean today/);
+});
+
+test("a skip after a full wait is still a busy skip: it alerts while an intake is waiting", () => {
+  const r = watch({ ...allOk(), 9: "pending", 10: "busy-after-wait", 11: "busy-after-wait", 12: "busy-after-wait" });
+  assert.equal(r.status, 1);
+  assert.match(r.stderr, /3 of 14 hourly runs today failed, timed out, skipped while an intake was waiting, or never ran \(11 ok\)/);
+});
+
+test("a skip after a full wait stays silent when nothing is waiting", () => {
+  const r = watch({ ...allOk(), 9: "complete", 10: "busy-after-wait", 11: "busy-after-wait", 12: "busy-after-wait" });
+  assert.equal(r.status, 0);
 });
 
 test("a clean run with nothing missing clears the waiting state", () => {
