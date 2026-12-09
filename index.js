@@ -96,6 +96,27 @@ function isTransientPreWorkTimeout(error) {
   return false;
 }
 
+// Accounts whose TherapyNotes view is narrowed: bltj lists 16 of the practice's
+// 20 clinicians, and a chart it cannot fully open shows no documents. On such a
+// login "no SOD/GAINSS rows" is not evidence of anything. (2026-12-09: the 09:35
+// run failed over from blta to bltj while the near-term refresh held blta,
+// read an intake whose documents had been in the chart since the day before as
+// empty, and sent the front desk a "STILL MISSING" escalation. 11/30 and 12/2
+// had the same read, without a send.) A document found is still proof; only a
+// "missing" answer is withheld, and the next hourly run on a full-view account
+// decides it.
+const NARROWED_VIEW_ACCOUNTS = new Set(['bltj']);
+
+// null = this run may act on the read; otherwise the reason it may not claim
+// documents are missing. `rows` is getDocumentTitles()'s answer (null = the list
+// was never shown), `missing` the classifier's verdict.
+function unverifiedMissingReason({ rows, missing, account }) {
+  if (missing.length === 0) return null;
+  if (rows === null || rows === undefined) return 'doc_list_unreadable';
+  if (NARROWED_VIEW_ACCOUNTS.has(String(account || '').toLowerCase())) return 'narrowed_view_account';
+  return null;
+}
+
 // A live holder of the account lock gets a bounded wait instead of costing
 // this whole hour (2026-12-08: from 2026-12-07 the near-term schedule refresh
 // started on every :35 of its weekday 08:00-17:55 five-minute cadence, the same
@@ -667,14 +688,26 @@ async function main() {
     // virtual intake still in the 3-day window, most already handled on an
     // earlier pass).
     let pendingCount = 0;
+    let unverifiedCount = 0;
     for (const it of intakes) {
       const rows = await tn.getDocumentTitles(page, it.patientId);
-      const { hasSOD, hasGAINSS } = await classifyDocs(rows);
-      results.push({ client: it.client, clinician: it.clinician, start: it.start, hasSOD, hasGAINSS });
+      const { hasSOD, hasGAINSS } = rows === null || rows === undefined
+        ? { hasSOD: false, hasGAINSS: false }
+        : await classifyDocs(rows);
       const missing = [];
       if (!hasSOD) missing.push('SOD');
       if (!hasGAINSS) missing.push('GAINSS');
       const decision = appointmentDecision(it, missing, opts, now);
+      const unverifiedReason = unverifiedMissingReason({ rows, missing, account: session.account });
+      results.push({ client: it.client, clinician: it.clinician, start: it.start, hasSOD, hasGAINSS, unverified: Boolean(unverifiedReason) });
+      if (unverifiedReason) {
+        // Loud, and never a "missing" claim: no nag, no escalation, nothing
+        // written to the ledger, so the next run decides it. Nothing waits.
+        unverifiedCount += 1;
+        console.log(`\n${it.client} — ${it.clinician} — ${humanAppt(it.start, decision.now)} (${decision.hoursToStart.toFixed(1)}h) | docs: unverified (${unverifiedReason}) — no missing claim made`);
+        console.error(`[unverified] ${unverifiedReason}: could not confirm documents missing (account=${session.account}); no reminder sent, next run decides`);
+        continue;
+      }
       console.log(`\n${it.client} — ${it.clinician} — ${humanAppt(it.start, decision.now)} (${decision.hoursToStart.toFixed(1)}h) | docs: ${missing.length ? 'missing ' + missing.join('+') : 'all present'}`);
 
       let outcome;
@@ -714,11 +747,13 @@ async function main() {
           ranAt, dateLabel,
           intakes: today.map(r => ({
             time: r.start.toLocaleTimeString('en-US', { hour: 'numeric', minute: '2-digit' }),
-            client: r.client, clinician: r.clinician, hasSOD: r.hasSOD, hasGAINSS: r.hasGAINSS,
+            client: r.client, clinician: r.clinician, hasSOD: r.hasSOD, hasGAINSS: r.hasGAINSS, unverified: r.unverified,
           })),
         });
         const reportPath = path.join(__dirname, 'data', 'digests', `${todayYmd}.html`);
-        if (!opts.dryRun) { writeReportAtomically(reportPath, reportHtml); saveSentKey(sent, digestKey, opts); }
+        // A report holding an unverified read is written but not marked done, so the
+        // next run rewrites it once a full-view login has read the chart.
+        if (!opts.dryRun) { writeReportAtomically(reportPath, reportHtml); if (!today.some(r => r.unverified)) saveSentKey(sent, digestKey, opts); }
         console.log(`\n[digest] ${opts.dryRun ? 'DRY — would write' : 'wrote'} local report for ${today.length} intake(s); not emailed.`);
       }
     }
@@ -732,8 +767,9 @@ async function main() {
       pendingCount,
       sentCount: sent.size - sentAtPhaseBStart,
       scrapeHealth,
-      health: rollupErrors.length ? 'red' : health,
-      alertCode: rollupErrors.length ? 'weekly_director_handoff_failed' : classification.alertCode,
+      unverifiedCount,
+      health: rollupErrors.length ? 'red' : health === 'green' && unverifiedCount > 0 ? 'yellow' : health,
+      alertCode: rollupErrors.length ? 'weekly_director_handoff_failed' : classification.alertCode || (unverifiedCount > 0 ? 'docs_unverified' : null),
       directorHandoffFailureCount: rollupErrors.length,
       zeroIntakeCandidateStreak: classification.zeroIntakeCandidateStreak,
       zeroIntakeCandidateDays: classification.zeroIntakeCandidateDays,
@@ -763,7 +799,7 @@ async function main() {
   console.log(`\nDone. durationMs=${Date.now() - startedAt} lockReleased=true`);
 }
 
-module.exports = { openTnSession, isTransientPreWorkTimeout, busySkipLine, LOCK_WAIT_MAX_MS, LOCK_WAIT_POLL_MS, WAITABLE_BUSY_REASONS, dispatch, saveSentKey, migrateLegacyLedgerKeys, appointmentDecision, digestSuppressible, runHealthVerdict, reportTnSessionFailure, readRunStatus, classificationSignal, reportClassificationHealth, selectCandidates, intakeVerdict, writeReportAtomically, writeRunStatus };
+module.exports = { unverifiedMissingReason, NARROWED_VIEW_ACCOUNTS, openTnSession, isTransientPreWorkTimeout, busySkipLine, LOCK_WAIT_MAX_MS, LOCK_WAIT_POLL_MS, WAITABLE_BUSY_REASONS, dispatch, saveSentKey, migrateLegacyLedgerKeys, appointmentDecision, digestSuppressible, runHealthVerdict, reportTnSessionFailure, readRunStatus, classificationSignal, reportClassificationHealth, selectCandidates, intakeVerdict, writeReportAtomically, writeRunStatus };
 
 // Print an error, then recurse into anything it bundles: AggregateError.errors
 // (cleanup collects several failures into one) and .cause chains. Without this

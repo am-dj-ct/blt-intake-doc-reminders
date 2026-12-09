@@ -16,6 +16,7 @@ const { classifyDocs } = require('../lib/classify');
   const page = session.page;
   try {
     const rows = await tn.getDocumentTitles(page, patientId);
+    if (rows === null) { console.log(JSON.stringify({ unreadable: true })); return; }
     const result = await classifyDocs(rows);
     console.log(JSON.stringify({ rowCount: rows.length, hasSOD: result.hasSOD, hasGAINSS: result.hasGAINSS }));
   } catch (e) {
