@@ -77,7 +77,9 @@ function saveCache(obj, now) {
 // Open a TN session through the exact reviewed broker. A confirmed rejection
 // from a fresh password submission may select the other standard account one
 // time, but only after this exact browser is dead and this exact lock release
-// is confirmed. Busy, cleanup, identity, and all post-open work never retry.
+// is confirmed. Cleanup, identity, and all post-open work never retry. A busy
+// account is the one thing that waits (bounded, see LOCK_WAIT_MAX_MS) before
+// the clean skip, and only for a live holder, never a reservation or cooldown.
 //
 // A transient pre-work timeout (TherapyNotes login stage timeout, or a bare
 // page.goto navigation timeout inside ensureLogin) is a host-contention
@@ -92,6 +94,32 @@ function isTransientPreWorkTimeout(error) {
   if (error?.code === "tn_identity_transient_read_error") return true;
   if (/^page\.goto: Timeout \d+ms exceeded\.$/.test(String(error?.message || ""))) return true;
   return false;
+}
+
+// A live holder of the account lock gets a bounded wait instead of costing
+// this whole hour (2026-12-08: from 2026-12-07 the near-term schedule refresh
+// started on every :35 of its weekday 08:00-17:55 five-minute cadence, the same
+// minute as this job, and took blta for 51-66 s (88 s at most); the job
+// skipped 10 hourly runs a day, each while an intake was waiting for
+// documents). 4 minutes is about three times the longest observed hold and
+// ends before the next :40 slot of that job. Each poll is the broker's own
+// skip-if-busy admission, so a held lock is never broken, shared or taken
+// over (only a dead owner's lock is reclaimed, exactly as before). Only a
+// live-holder reason waits: a reservation or cooldown never does.
+const LOCK_WAIT_MAX_MS = 4 * 60 * 1000;
+const LOCK_WAIT_POLL_MS = 15 * 1000;
+const WAITABLE_BUSY_REASONS = new Set(['lock_busy', 'lock_busy_pending_owner', 'takeover_mutex_busy', 'lock_busy_after_takeover']);
+
+// The one log line for a run that never got the account. The watcher
+// (scripts/watch-intake-doc.sh) keys on the "[skip] TN account busy" prefix;
+// the holder (a job label, never client data) and the wait are for people.
+function busySkipLine(session) {
+  const detail = [
+    `reason=${session.reason || 'busy'}`,
+    session.holder ? `holder=${session.holder}` : null,
+    session.waitedMs ? `waited=${Math.round(session.waitedMs / 1000)}s` : null,
+  ].filter(Boolean).join(', ');
+  return `[skip] TN account busy (skip-if-busy lock, ${detail}) — skipping this run cleanly; will retry next hourly pass.`;
 }
 
 async function openTnSession(opts = {}, deps = {}) {
@@ -111,7 +139,10 @@ async function openTnSession(opts = {}, deps = {}) {
       browserProfileDir: profileDir,
       recoverStaleEnvelope,
     });
-    if (!lockSession.ok) return { skip: true, reason: lockSession.reason };
+    if (!lockSession.ok) {
+      const holder = lockSession.holder?.jobName;
+      return { skip: true, reason: lockSession.reason, ...(holder ? { holder: String(holder) } : {}) };
+    }
 
     let launched;
     try {
@@ -183,33 +214,63 @@ async function openTnSession(opts = {}, deps = {}) {
       return openOnce({ recoverStaleEnvelope: true });
     }
   };
-  try {
-    return await openWithEnvelopeRecovery();
-  } catch (error) {
-    // A current system-Chrome startup can occasionally reach Playwright's
-    // bounded launch timeout before its control pipe is ready. openOnce only
-    // returns this original error after cleanup was confirmed; cleanup
-    // uncertainty is wrapped in an AggregateError and never reaches here.
-    // Re-resolve and re-acquire the same account once. A launch timeout is a
-    // known stale-persistent-profile signature in this fleet, so preserve the
-    // failed profile and retry from a fresh one inside the broker-owned
-    // prelaunch window instead of opening the same broken bytes twice.
-    if (/^browserType\.launchPersistentContext: Timeout \d+ms exceeded\./.test(String(error?.message || ""))) {
-      return openWithEnvelopeRecovery({ recoverStaleEnvelope: true });
+  const openWithRetries = async () => {
+    try {
+      return await openWithEnvelopeRecovery();
+    } catch (error) {
+      // A current system-Chrome startup can occasionally reach Playwright's
+      // bounded launch timeout before its control pipe is ready. openOnce only
+      // returns this original error after cleanup was confirmed; cleanup
+      // uncertainty is wrapped in an AggregateError and never reaches here.
+      // Re-resolve and re-acquire the same account once. A launch timeout is a
+      // known stale-persistent-profile signature in this fleet, so preserve the
+      // failed profile and retry from a fresh one inside the broker-owned
+      // prelaunch window instead of opening the same broken bytes twice.
+      if (/^browserType\.launchPersistentContext: Timeout \d+ms exceeded\./.test(String(error?.message || ""))) {
+        return openWithEnvelopeRecovery({ recoverStaleEnvelope: true });
+      }
+      // A transient login/page-contention timeout only reaches this bare form
+      // when cleanup already confirmed the browser dead and the account lock
+      // released (see the safeToClose handling above) — so it is safe to
+      // re-resolve and re-acquire the same pool once, exactly like the two
+      // retries above. This is a single, un-looped retry: if the retry itself
+      // throws (transient again, or anything else), it propagates straight out
+      // and this run fails loudly with no third attempt. Nothing before this
+      // point in main() sends a reminder, so a retry here can never double-send.
+      if (isTransientPreWorkTimeout(error)) {
+        return openWithEnvelopeRecovery();
+      }
+      throw error;
     }
-    // A transient login/page-contention timeout only reaches this bare form
-    // when cleanup already confirmed the browser dead and the account lock
-    // released (see the safeToClose handling above) — so it is safe to
-    // re-resolve and re-acquire the same pool once, exactly like the two
-    // retries above. This is a single, un-looped retry: if the retry itself
-    // throws (transient again, or anything else), it propagates straight out
-    // and this run fails loudly with no third attempt. Nothing before this
-    // point in main() sends a reminder, so a retry here can never double-send.
-    if (isTransientPreWorkTimeout(error)) {
-      return openWithEnvelopeRecovery();
+  };
+
+  // A live holder gets a bounded wait (see LOCK_WAIT_MAX_MS). The broker is
+  // loaded once above; each pass re-resolves and re-acquires through the same
+  // pre-work path, so the cooldown and intent-marker checks run immediately
+  // before every acquisition, never against a decision made minutes earlier.
+  // Nothing in this loop touches TherapyNotes, the ledger or any email: those
+  // all start only after a pass returns a held session.
+  const sleep = deps.sleep || ((ms) => new Promise((resolve) => setTimeout(resolve, ms)));
+  const clock = deps.now || Date.now;
+  const maxWaitMs = deps.lockWaitMaxMs ?? LOCK_WAIT_MAX_MS;
+  const pollMs = deps.lockWaitPollMs ?? LOCK_WAIT_POLL_MS;
+  const waitStartedAt = clock();
+  let result = await openWithRetries();
+  let announced = false;
+  while (result.skip && WAITABLE_BUSY_REASONS.has(result.reason) &&
+         (clock() - waitStartedAt) + pollMs <= maxWaitMs) {
+    if (!announced) {
+      announced = true;
+      console.log(`[wait] TN account busy (reason=${result.reason}${result.holder ? `, holder=${result.holder}` : ''}) — waiting up to ${Math.round(maxWaitMs / 1000)}s for it to free.`);
     }
-    throw error;
+    await sleep(pollMs);
+    result = await openWithRetries();
   }
+  if (!announced) return result;
+  const waitedMs = clock() - waitStartedAt;
+  if (result.skip) return { ...result, waitedMs };
+  console.log(`[wait] got the TN account after ${Math.round(waitedMs / 1000)}s.`);
+  return result;
 }
 
 function startOfDay(d) { const x = new Date(d); x.setHours(0, 0, 0, 0); return x; }
@@ -506,7 +567,7 @@ async function main() {
     throw error;
   }
   if (session.skip) {
-    console.log(`\n[skip] TN account busy (skip-if-busy lock, reason=${session.reason || 'busy'}) — skipping this run cleanly; will retry next hourly pass.`);
+    console.log(`\n${busySkipLine(session)}`);
     console.log('\nDone.');
     return;
   }
@@ -689,7 +750,7 @@ async function main() {
   console.log(`\nDone. durationMs=${Date.now() - startedAt} lockReleased=true`);
 }
 
-module.exports = { openTnSession, isTransientPreWorkTimeout, dispatch, saveSentKey, migrateLegacyLedgerKeys, appointmentDecision, digestSuppressible, runHealthVerdict, reportTnSessionFailure, readRunStatus, classificationSignal, reportClassificationHealth, selectCandidates, intakeVerdict, writeReportAtomically, writeRunStatus };
+module.exports = { openTnSession, isTransientPreWorkTimeout, busySkipLine, LOCK_WAIT_MAX_MS, LOCK_WAIT_POLL_MS, WAITABLE_BUSY_REASONS, dispatch, saveSentKey, migrateLegacyLedgerKeys, appointmentDecision, digestSuppressible, runHealthVerdict, reportTnSessionFailure, readRunStatus, classificationSignal, reportClassificationHealth, selectCandidates, intakeVerdict, writeReportAtomically, writeRunStatus };
 
 // Print an error, then recurse into anything it bundles: AggregateError.errors
 // (cleanup collects several failures into one) and .cause chains. Without this
