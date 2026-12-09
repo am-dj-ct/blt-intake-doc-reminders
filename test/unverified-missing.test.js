@@ -1,0 +1,136 @@
+'use strict';
+// 2026-12-09: a run that failed over to the narrowed-view login (bltj) read an
+// intake's documents as empty and told the front desk they were STILL MISSING
+// although they had been in the chart since the day before. Synthetic data only.
+const test = require('node:test');
+const assert = require('node:assert/strict');
+const fs = require('node:fs');
+const os = require('node:os');
+const path = require('node:path');
+const { spawnSync } = require('node:child_process');
+const { unverifiedMissingReason } = require('../index');
+const { getDocumentTitles } = require('../lib/tn');
+const templates = require('../lib/templates');
+
+test('a missing answer from the narrowed-view account or an unreadable list is withheld', () => {
+  assert.equal(unverifiedMissingReason({ rows: [], missing: ['SOD', 'GAINSS'], account: 'bltj' }), 'narrowed_view_account');
+  assert.equal(unverifiedMissingReason({ rows: ['x'], missing: ['GAINSS'], account: 'BLTJ' }), 'narrowed_view_account');
+  assert.equal(unverifiedMissingReason({ rows: null, missing: ['SOD', 'GAINSS'], account: 'blta' }), 'doc_list_unreadable');
+});
+
+test('documents found are still proof on any account, and a full-view empty chart is a real miss', () => {
+  assert.equal(unverifiedMissingReason({ rows: ['SOD'], missing: [], account: 'bltj' }), null);
+  assert.equal(unverifiedMissingReason({ rows: [], missing: ['SOD', 'GAINSS'], account: 'blta' }), null);
+  assert.equal(unverifiedMissingReason({ rows: [], missing: ['SOD', 'GAINSS'], account: 'blt2' }), null);
+});
+
+test('a documents page showing neither the table nor an explicit None reads as unreadable, not empty', async () => {
+  const page = {
+    goto: async () => {}, waitForTimeout: async () => {}, waitForFunction: async () => { throw new Error('synthetic timeout'); },
+    evaluate: async fn => {
+      const body = { innerText: 'Synthetic permission page' };
+      global.document = { body, querySelectorAll: () => [] };
+      try { return fn(); } finally { delete global.document; }
+    },
+  };
+  assert.equal(await getDocumentTitles(page, 'syntheticPatient'), null);
+});
+
+test('the local digest never shows an unverified read as a miss', () => {
+  const html = templates.digestReport({ ranAt: 'x', dateLabel: 'y', intakes: [
+    { time: '1:00 PM', client: 'Synthetic A', clinician: 'C', hasSOD: false, hasGAINSS: false, unverified: true },
+    { time: '2:00 PM', client: 'Synthetic B', clinician: 'C', hasSOD: false, hasGAINSS: false, unverified: false },
+  ] });
+  assert.match(html, /Synthetic A<\/b> \(C\) — not verified this run/);
+  assert.match(html, /Synthetic B<\/b> \(C\) — SOD ✗ &middot; GAINSS ✗/);
+});
+
+// Runs the real index.js with a synthetic TherapyNotes, one intake at 14:00,
+// "now" 13:00 (escalation window), and a send stub that records instead of mailing.
+function runJob(t, { account, rows }) {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'intake-unverified-'));
+  t.after(() => fs.rmSync(root, { recursive: true, force: true }));
+  fs.mkdirSync(path.join(root, 'lib'));
+  fs.mkdirSync(path.join(root, 'data/status'), { recursive: true });
+  for (const file of ['index.js', 'config.js', 'lib/ledger.js', 'lib/templates.js', 'lib/finish-run.js', 'lib/director-rollup.js', 'lib/classification-state.js']) {
+    fs.copyFileSync(path.join(__dirname, '..', file), path.join(root, file));
+  }
+  fs.writeFileSync(path.join(root, 'preload.js'), `
+    const Module = require('node:module'), fs = require('node:fs'), path = require('node:path');
+    const original = Module._load, root = __dirname;
+    let day;
+    Module._load = function(request, parent, isMain) {
+      if (parent?.filename === path.join(root, 'index.js')) {
+        if (request === './lib/tn') return {
+          ymd: d => d.toISOString().slice(0,10),
+          parseApptStart: (d, time) => new Date(d + 'T' + time + ':00Z'),
+          launch: async () => ({ page: {} }),
+          gotoDay: async (_page, d) => { day = d; return { ok: true, coverageOk: true }; },
+          scrapeDayGrid: async () => day === '2099-09-28' ? [{ client: 'Synthetic Client', clinician: 'Synthetic Clinician', time: '14:00', aria: 'synthetic', status: 'scheduled' }] : [],
+          classifyAppointment: async () => ({ isIntake: true, isTelehealth: true, patientId: 'syntheticPatient' }),
+          getDocumentTitles: async () => ${JSON.stringify(rows)},
+        };
+        if (request === './lib/account-broker') return { loadBroker: () => ({ withPreWorkAccountFailover: async fn => fn() }) };
+        if (request === './lib/tn-account-session') return {
+          isEnabled: () => true,
+          resolveAccount: async () => ({ decision: { resolved: { account: ${JSON.stringify(account)} } } }),
+          profileDirFor: () => path.join(root, 'profile'),
+          acquireSession: async () => ({ ok: true, verifyStillOwner: () => ({ ok: true }) }),
+          ensureLoginAndIdentity: async () => {},
+          cleanupAndRelease: async () => ({ confirmed: true }),
+        };
+        if (request === './lib/classify') return { classifyDocs: async r => ({ hasSOD: r.length > 0, hasGAINSS: r.length > 1 }) };
+        if (request === './lib/send') return { sendEmail: async m => { fs.appendFileSync(path.join(root, 'sends'), m.subject + '\\n'); } };
+      }
+      return original.call(this, request, parent, isMain);
+    };
+  `);
+  const result = spawnSync(process.execPath, ['--require', path.join(root, 'preload.js'), path.join(root, 'index.js'), '--date', '2099-09-28', '--time', '13:00'], {
+    env: { ...process.env, TZ: 'UTC' }, encoding: 'utf8', timeout: 8000,
+  });
+  const sendsFile = path.join(root, 'sends');
+  return {
+    result,
+    sends: fs.existsSync(sendsFile) ? fs.readFileSync(sendsFile, 'utf8').trim().split('\n') : [],
+    ledger: fs.existsSync(path.join(root, 'data/sent.json')) ? JSON.parse(fs.readFileSync(path.join(root, 'data/sent.json'))).sent.filter(k => !k.endsWith('#digest')) : [],
+    status: JSON.parse(fs.readFileSync(path.join(root, 'data/status/latest.json'))),
+  };
+}
+
+test('narrowed-view login reading an empty chart sends no missing claim, records nothing, and says so loudly', t => {
+  const { result, sends, ledger, status } = runJob(t, { account: 'bltj', rows: [] });
+  assert.equal(result.status, 0, result.stderr);
+  assert.deepEqual(sends, []);
+  assert.deepEqual(ledger, []);
+  assert.match(result.stdout, /\| docs: unverified \(narrowed_view_account\)/);
+  assert.doesNotMatch(result.stdout, /\| docs: missing/);
+  assert.match(result.stderr, /\[unverified\] narrowed_view_account/);
+  assert.equal(status.unverifiedCount, 1);
+  assert.equal(status.alertCode, 'docs_unverified');
+  assert.equal(status.health, 'yellow');
+});
+
+test('an unreadable document list on a full-view account also sends no missing claim', t => {
+  const { result, sends, status } = runJob(t, { account: 'blta', rows: null });
+  assert.equal(result.status, 0, result.stderr);
+  assert.deepEqual(sends, []);
+  assert.match(result.stderr, /\[unverified\] doc_list_unreadable/);
+  assert.equal(status.unverifiedCount, 1);
+});
+
+test('control: the same empty chart read on a full-view account still escalates at once', t => {
+  const { result, sends, status } = runJob(t, { account: 'blta', rows: [] });
+  assert.equal(result.status, 0, result.stderr);
+  assert.equal(sends.length, 1);
+  assert.match(sends[0], /STILL MISSING intake docs/);
+  assert.match(result.stdout, /\| docs: missing SOD\+GAINSS/);
+  assert.equal(status.unverifiedCount, 0);
+  assert.equal(status.health, 'green');
+});
+
+test('control: documents found on the narrowed-view account still confirm', t => {
+  const { result, sends } = runJob(t, { account: 'bltj', rows: ['SOD row', 'GAINSS row'] });
+  assert.equal(result.status, 0, result.stderr);
+  assert.equal(sends.length, 1);
+  assert.match(sends[0], /Intake docs received/);
+});

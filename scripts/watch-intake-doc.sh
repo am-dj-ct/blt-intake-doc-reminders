@@ -46,7 +46,7 @@ try:
                 except ValueError:
                     cur = None
                     continue
-                cur = {"start": start, "done": False, "bad": False, "busy": False, "waiting": False, "work_complete": False, "recovered": False}
+                cur = {"start": start, "done": False, "bad": False, "busy": False, "waiting": False, "work_complete": False, "recovered": False, "unverified": False}
                 runs.append(cur)
                 continue
             if cur is None:
@@ -63,6 +63,12 @@ try:
                 cur["busy"] = True
             elif "| docs: missing" in line:
                 cur["waiting"] = True
+            elif "| docs: unverified" in line or line.startswith("[unverified]"):
+                # The run could not confirm the documents of an intake (narrowed-view
+                # login or unreadable list) and made no claim: an unanswered
+                # intake, so the run is neither clean nor proof the queue is empty.
+                cur["unverified"] = True
+                cur["waiting"] = True
 except FileNotFoundError:
     pass
 
@@ -76,7 +82,7 @@ if running and slots:
 # an intake still missing documents. With no completed check before it in the log,
 # nothing proves the queue was empty, so it counts as bad.
 def work_ok(r):
-    return not r["busy"] and (r["work_complete"] or (r["done"] and not r["bad"]))
+    return not r["busy"] and not r["unverified"] and (r["work_complete"] or (r["done"] and not r["bad"]))
 
 waiting = None
 for r in runs:

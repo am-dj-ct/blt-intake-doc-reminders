@@ -18,6 +18,7 @@ function runLog(outcomes) {
     if (outcome === "ok") return `${head}Virtual intakes in window: 0\n\nDone.\n`;
     // A clean run that saw an intake still missing documents (synthetic names).
     if (outcome === "pending") return `${head}Virtual intakes in window: 1\n\nTest Client — Test Clinician — Mon 9/28 4:00 PM (5.0h) | docs: missing SOD+GAINSS\n  [skip] nag — already sent for Test Client\n\nDone.\n`;
+    if (outcome === "unverified") return `${head}Virtual intakes in window: 1\n\nTest Client — Test Clinician — Mon 9/28 4:00 PM (5.0h) | docs: unverified (narrowed_view_account) — no missing claim made\n[unverified] narrowed_view_account: could not confirm documents missing\n[work-complete] status=ok\n\nDone.\n`;
     if (outcome === "complete") return `${head}Virtual intakes in window: 1\n\nTest Client — Test Clinician — Mon 9/28 4:00 PM (5.0h) | docs: all present\n  [skip] confirm — already sent for Test Client\n\nDone.\n`;
     if (outcome.startsWith("work-")) {
       const pending = outcome === "work-pending-timeout";
@@ -196,4 +197,16 @@ test("completed work updates waiting state before teardown failure", () => {
 test("yesterday's teardown problems do not alert today", () => {
   const previous = runLog({ 20: "work-timeout" }).replaceAll("2026-09-29T", "2026-09-28T");
   assert.equal(watch(allOk(), undefined, previous).status, 0);
+});
+
+test("runs that could not verify an intake's documents are not clean hours: three alert", () => {
+  const log = { ...allOk(), 9: "unverified", 10: "unverified", 11: "unverified" };
+  const r = watch(log);
+  assert.equal(r.status, 1);
+  assert.match(r.stderr, /3 of 14 hourly runs today failed/);
+});
+
+test("two unverified runs stay silent", () => {
+  const r = watch({ ...allOk(), 9: "unverified", 10: "unverified" });
+  assert.equal(r.status, 0);
 });
