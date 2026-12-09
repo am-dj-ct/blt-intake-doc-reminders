@@ -235,7 +235,9 @@ broken, shared or taken over. A busy answer returns before any browser starts,
 so nothing touches TherapyNotes while the holder has the account; the pass that
 wins the lock launches and logs in as before, and the ledger and every email
 still start only after the session is open. The bound is on a monotonic clock
-and no new attempt starts once it has passed. Only
+and no new poll starts once it has passed. The one retry a failed attempt
+already had (launch timeout, transient login or identity timeout) is unchanged
+and is spent at most once per run, however many polls came before it. Only
 `lock_busy`, `lock_busy_pending_owner`, `takeover_mutex_busy` and
 `lock_busy_after_takeover` wait; a reservation, cooldown or any other refusal
 skips at once as before. If the holder outlasts the wait the run is the same

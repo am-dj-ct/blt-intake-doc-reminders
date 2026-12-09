@@ -214,6 +214,9 @@ async function openTnSession(opts = {}, deps = {}) {
       return openOnce({ recoverStaleEnvelope: true });
     }
   };
+  // The two retries below are the run's, spent at most once each however many
+  // times a busy account is polled: waiting must not replenish them.
+  const retried = { launchTimeout: false, transient: false };
   const openWithRetries = async () => {
     try {
       return await openWithEnvelopeRecovery();
@@ -226,7 +229,8 @@ async function openTnSession(opts = {}, deps = {}) {
       // known stale-persistent-profile signature in this fleet, so preserve the
       // failed profile and retry from a fresh one inside the broker-owned
       // prelaunch window instead of opening the same broken bytes twice.
-      if (/^browserType\.launchPersistentContext: Timeout \d+ms exceeded\./.test(String(error?.message || ""))) {
+      if (!retried.launchTimeout && /^browserType\.launchPersistentContext: Timeout \d+ms exceeded\./.test(String(error?.message || ""))) {
+        retried.launchTimeout = true;
         return openWithEnvelopeRecovery({ recoverStaleEnvelope: true });
       }
       // A transient login/page-contention timeout only reaches this bare form
@@ -237,7 +241,8 @@ async function openTnSession(opts = {}, deps = {}) {
       // throws (transient again, or anything else), it propagates straight out
       // and this run fails loudly with no third attempt. Nothing before this
       // point in main() sends a reminder, so a retry here can never double-send.
-      if (isTransientPreWorkTimeout(error)) {
+      if (!retried.transient && isTransientPreWorkTimeout(error)) {
+        retried.transient = true;
         return openWithEnvelopeRecovery();
       }
       throw error;
@@ -253,7 +258,8 @@ async function openTnSession(opts = {}, deps = {}) {
   // does win the lock goes on to launch and log in exactly as before, and the
   // ledger and every email still start only after openTnSession returns.
   // The bound is measured on a monotonic clock: a wall-clock step (NTP, sleep
-  // and wake) must neither stretch nor cut the wait.
+  // and wake) must neither stretch nor cut the wait. It limits the polling for a
+  // busy holder only; the whole run stays under the wrapper's 30-minute cap.
   const sleep = deps.sleep || ((ms) => new Promise((resolve) => setTimeout(resolve, ms)));
   const clock = deps.now || (() => performance.now());
   const maxWaitMs = deps.lockWaitMaxMs ?? LOCK_WAIT_MAX_MS;
@@ -269,7 +275,7 @@ async function openTnSession(opts = {}, deps = {}) {
     }
     await sleep(pollMs);
     // A starved host can resume a timer long after it was due. Past the bound,
-    // start no further admission: keep the last busy answer.
+    // poll no more: keep the last busy answer.
     if (clock() - waitStartedAt > maxWaitMs) break;
     result = await openWithRetries();
   }

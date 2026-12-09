@@ -302,6 +302,21 @@ test("a transient pre-work timeout after the wait still gets only its one retry"
   assert.equal(lane.events.filter((e) => e.startsWith("launch:")).length, 2);
 });
 
+test("polling a busy account does not replenish a spent retry: no third browser attempt", async (t) => {
+  quietLog(t);
+  const clock = fakeClock();
+  // pass 1 busy; pass 2 opens, login times out, its one retry finds the account busy again;
+  // the next poll opens, login times out again, and that second timeout must propagate.
+  const lane = harness({
+    accounts: ["blta"],
+    busySequence: [{ reason: "lock_busy", holder: "synthetic.near-term" }, null, { reason: "lock_busy", holder: "synthetic.near-term" }, null],
+    loginFailures: [undefined, loginStageTimeoutError(), undefined, loginStageTimeoutError()],
+  });
+  await assert.rejects(() => openTnSession({}, { ...lane.deps, ...clock.deps }), /login timed out/);
+  assert.equal(lane.events.filter((e) => e.startsWith("launch:")).length, 2);
+  assert.equal(lane.events.filter((e) => e.startsWith("login:")).length, 2);
+});
+
 test("the busy skip line keeps the watcher's prefix and the old text when nothing waited", () => {
   assert.equal(
     busySkipLine({ skip: true, reason: "busy" }),
