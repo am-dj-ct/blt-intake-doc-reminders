@@ -751,7 +751,9 @@ async function main() {
           })),
         });
         const reportPath = path.join(__dirname, 'data', 'digests', `${todayYmd}.html`);
-        if (!opts.dryRun) { writeReportAtomically(reportPath, reportHtml); saveSentKey(sent, digestKey, opts); }
+        // A report holding an unverified read is written but not marked done, so the
+        // next run rewrites it once a full-view login has read the chart.
+        if (!opts.dryRun) { writeReportAtomically(reportPath, reportHtml); if (!today.some(r => r.unverified)) saveSentKey(sent, digestKey, opts); }
         console.log(`\n[digest] ${opts.dryRun ? 'DRY — would write' : 'wrote'} local report for ${today.length} intake(s); not emailed.`);
       }
     }

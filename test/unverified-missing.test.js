@@ -119,9 +119,10 @@ test('an unreadable document list on a full-view account also sends no missing c
 });
 
 test('control: the same empty chart read on a full-view account still escalates at once', t => {
-  const { result, sends, status } = runJob(t, { account: 'blta', rows: [] });
+  const { result, sends, status, ledger } = runJob(t, { account: 'blta', rows: [] });
   assert.equal(result.status, 0, result.stderr);
   assert.equal(sends.length, 1);
+  assert.equal(ledger.length, 1);
   assert.match(sends[0], /STILL MISSING intake docs/);
   assert.match(result.stdout, /\| docs: missing SOD\+GAINSS/);
   assert.equal(status.unverifiedCount, 0);
@@ -129,7 +130,8 @@ test('control: the same empty chart read on a full-view account still escalates 
 });
 
 test('control: documents found on the narrowed-view account still confirm', t => {
-  const { result, sends } = runJob(t, { account: 'bltj', rows: ['SOD row', 'GAINSS row'] });
+  const { result, sends, ledger } = runJob(t, { account: 'bltj', rows: ['SOD row', 'GAINSS row'] });
+  assert.equal(ledger.length, 1);
   assert.equal(result.status, 0, result.stderr);
   assert.equal(sends.length, 1);
   assert.match(sends[0], /Intake docs received/);
