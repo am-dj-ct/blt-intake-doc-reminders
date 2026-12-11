@@ -119,7 +119,7 @@ test('templates name only the required forms and correct appointment kind', () =
       assert.match(text, new RegExp(rule.label));
       assert.doesNotMatch(text, /—|the practice/);
       if (rule === psych) {
-        assert.match(text, /Laura Cain's SOD/);
+        assert.match(text, /SOD for Laura Cain/);
         assert.doesNotMatch(text, /GAINSS|virtual intake|Since it's telehealth/);
       }
     }
