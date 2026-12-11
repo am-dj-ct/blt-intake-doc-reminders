@@ -67,10 +67,11 @@ const APPOINTMENT_RULES = [
     // to requiredDocs and uncomment its definition after the title is confirmed.
     // documentDefinitions: { MedicationConsent: 'Signed telehealth/medication consent' },
   },
-  { id: 'sud-assessment', enabled: false, cpt: null, clinicians: ['Stacy Gardea'],
+  { id: 'sud-assessment', enabled: true, cpt: 'H0001', serviceWord: 'assessment', clinicians: ['Stacy Gardea'],
     telehealthOnly: false, label: 'SUD assessment', requiredDocs: ['SOD', 'GAINSS'] },
-  // TODO: Confirm Stacy's assessment CPT from the first schedule read's cache
-  // (clinician, cpt, service and type), then set cpt and enabled: true above.
+  // Billie, Hub Office Ally copy, 2026-12-11: Stacy billed h0001. TN's code is
+  // unknown; insurance claims have no H-code and Part 2 visits may be withheld.
+  // Match H0001 OR the popup service/type word assessment; never grid bubbles.
 ];
 
 // ---- Document detection ----

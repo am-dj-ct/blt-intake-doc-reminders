@@ -10,11 +10,11 @@ Edit `APPOINTMENT_RULES` in `config.js`. Each rule declares a stable `id`, `enab
 | --- | --- | --- | --- |
 | Normal intake | 90791, any clinician, telehealth only | SOD + GAINSS | Enabled |
 | Psychiatric evaluation | 90792, Laura Cain, any modality | Laura's own SOD only | Enabled |
-| SUD assessment | Stacy Gardea, any modality, CPT not yet confirmed | SOD + GAINSS | Disabled |
+| SUD assessment | Stacy Gardea, any modality, H0001 or popup service/type word assessment | SOD + GAINSS | Enabled |
 
 90792 appointments never use the generic intake rule, even when labeled “Psychiatry Intake.” Telehealth 90792 appointments previously received the generic SOD + GAINSS reminder; Laura's now require her own SOD only, and her in-person evaluations qualify too. A SOD for another clinician does not count for Laura. A missing CPT can use intake type text as the normal intake fallback; a known different CPT cannot.
 
-Stacy's rule stays switched off until her assessment CPT is confirmed from the first schedule read. The appointment cache now retains clinician, popup service label and type alongside CPT so that discovery does not require guessing. Old cache entries without a service label are refreshed on the next schedule read. After confirmation, set the CPT and enable her rule. Laura's commented consent slot supports a later form by adding its name to `requiredDocs` and its description to `documentDefinitions`.
+Stacy's rule matches H0001 case-insensitively or the whole word assessment in the popup service/type. Billie confirmed lowercase h0001 in the Hub Office Ally copy on December 11; the TherapyNotes code remains unknown, insurance claims have no H-code, and Part 2 visits may be withheld. Ordinary 90791 telehealth intakes retain the first rule; one rule wins by list order. The appointment cache retains clinician, popup service label and type alongside CPT. Laura's commented consent slot supports a later form by adding its name to `requiredDocs` and its description to `documentDefinitions`.
 
 Normal intake ledger keys stay unchanged. New appointment kinds use separate stage namespaces, so their reminders cannot collide with intake reminders. Existing staff mailbox validation still runs before Graph sends.
 
@@ -268,3 +268,5 @@ finished is a clean run, a skip after the wait is a busy skip.
 ## Browsers on the Mac mini (Jesse, 2026-12-05)
 
 Jesse's browser is `/Users/alexmercer/Desktop/Google Chrome.app` (normal Chrome, his Google account). Jesse and the six Claude agents share it. Anything Jesse must see, approve or take over happens there, through Claude in Chrome after list_connected_browsers + a probe-tab check shows it's his (never trust the "Browser N" name); maximize the window before proceeding. Never `open -a "Google Chrome"` (goes to /Applications), never a test Chrome, never the agents' or a job's Chrome for his work. Automation Chromes run hidden in their own profiles and never appear in his dock: scheduled jobs here launch their browser headless, and a visible (headed) browser is only for a person debugging at the Mac. No job may launch the Desktop Chrome binary. Full rule: `~/.blt-council/TEAM.md`, Browser section.
+
+Dry runs write data/status/dry-run.json, including timeout/failure status, and leave latest.json untouched. The wrapper skips all Sentinel capture, check-in and fallback logging for dry runs and for every non-live checkout. Live scheduled runs retain their existing Sentinel verdicts. Synthetic wrapper tests use disposable copied fixtures.
