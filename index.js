@@ -489,7 +489,7 @@ function runHealthVerdict(gridByDay) {
 // found, and how many reminder/digest sends actually happened this run.
 // Counts only — no client names, dates only as YMD, no PHI.
 const { readClassificationState } = require('./lib/classification-state');
-const STATUS_PATH = path.join(__dirname, 'data', 'status', 'latest.json');
+const STATUS_PATH = path.join(__dirname, 'data', 'status', process.argv.includes('--dry-run') ? 'dry-run.json' : 'latest.json');
 function readRunStatus(statusPath = STATUS_PATH) {
   try { return JSON.parse(fs.readFileSync(statusPath, 'utf8')); }
   catch (e) { if (e.code === 'ENOENT' || e instanceof SyntaxError) return null; throw e; }

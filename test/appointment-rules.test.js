@@ -2,7 +2,7 @@
 const test = require('node:test');
 const assert = require('node:assert/strict');
 const { APPOINTMENT_RULES: rules, FRONTDESK, SENDER, CLINICIAN_EMAILS } = require('../config');
-const { matchRule, missingDocuments, reminderKey } = require('../lib/appointment-rules');
+const { matchRule, missingDocuments, reminderKey, codeFromService } = require('../lib/appointment-rules');
 const { dispatch, appointmentDecision } = require('../index');
 const { classifyDocs } = require('../lib/classify');
 const ledger = require('../lib/ledger');
@@ -27,15 +27,25 @@ test('90792 Psychiatry Intake exclusively matches Laura, in either modality', ()
   assert.equal(matchRule(appointment({ patientId: null })), null);
 });
 
-test('Stacy stays disabled with unknown code; config alone enables a known code', () => {
-  assert.equal(sud.enabled, false);
-  assert.equal(sud.cpt, null);
-  const candidate = appointment({ cpt: 'SYNTHETIC', clinician: 'Stacy Gardea', isTelehealth: false });
-  assert.equal(matchRule(candidate), null);
-  assert.equal(matchRule(candidate, [{ ...sud, cpt: 'SYNTHETIC' }]), null);
-  const configured = { ...sud, cpt: 'SYNTHETIC', enabled: true };
-  assert.equal(matchRule(candidate, [configured]), configured);
-  assert.equal(matchRule({ ...candidate, clinician: 'Laura Cain' }, [configured]), null);
+test('Stacy matches H0001 or popup assessment text, any modality, with one winner', () => {
+  assert.equal(sud.enabled, true);
+  for (const isTelehealth of [true, false]) {
+    for (const fields of [{ cpt: 'h0001' }, { cpt: '90837', service: 'SUD ASSESSMENT' },
+      { cpt: null, type: 'Assessment' }]) {
+      const candidate = appointment({ clinician: 'Stacy Gardea', isTelehealth, ...fields });
+      assert.equal(matchRule(candidate), sud);
+      assert.equal(matchRule(candidate, [{ ...sud, enabled: false }]), null);
+      assert.equal(matchRule({ ...candidate, clinician: 'Laura Cain' }), null);
+    }
+  }
+  assert.equal(matchRule(appointment({ clinician: 'Stacy Gardea' })), intake);
+  assert.equal(matchRule(appointment({ clinician: 'Stacy Gardea', cpt: '90837', type: 'Reassessment' })), null);
+  const overlap = appointment({ clinician: 'Stacy Gardea', service: 'Assessment' });
+  assert.equal(matchRule(overlap), intake);
+  assert.equal(matchRule(overlap, [sud, intake]), sud);
+  // The selected rule alone supplies the stage and key, even when both match.
+  assert.equal(rules.filter(rule => matchRule(overlap, [rule])).length, 2);
+  assert.equal([matchRule(overlap)].map(rule => reminderKey(ledger, 'Synthetic', '2099-01-01', 'nag', rule)).length, 1);
 });
 
 test('required document sets follow the matched rule', () => {
@@ -128,7 +138,7 @@ test('templates name only the required forms and correct appointment kind', () =
   assert.doesNotMatch(report, /GAINSS/);
 });
 
-test('popup classification retains the service label and never calls 90792 a generic intake', async () => {
+for (const code of ['90792', 'h0001', 'H0001']) test('popup classification retains the service label and never calls 90792 a generic intake', async () => {
   const { classifyAppointment } = require('../lib/tn');
   const bubble = { scrollIntoViewIfNeeded: async () => {}, click: async () => {} };
   const page = {
@@ -136,7 +146,7 @@ test('popup classification retains the service label and never calls 90792 a gen
     evaluate: async fn => {
       const select = text => ({ selectedIndex: 0, options: [{ textContent: text }] });
       global.document = {
-        getElementById: id => id.endsWith('ServiceCodeSelect') ? select('90792 Psychiatry Evaluation')
+        getElementById: id => id.endsWith('ServiceCodeSelect') ? select(code + ' Psychiatry Evaluation')
           : id.endsWith('TypeSelect') ? select('Psychiatry Intake') : { checked: false },
         querySelector: () => ({ getAttribute: () => '/app/patients/edit/syntheticId/' }),
       };
@@ -145,7 +155,21 @@ test('popup classification retains the service label and never calls 90792 a gen
   };
   const result = await classifyAppointment(page, 'synthetic');
   assert.equal(result.isIntake, false);
-  assert.equal(result.cpt, '90792');
-  assert.equal(result.service, '90792 Psychiatry Evaluation');
+  assert.equal(result.cpt, code.toUpperCase());
+  assert.equal(result.service, code + ' Psychiatry Evaluation');
   assert.equal(result.type, 'Psychiatry Intake');
+});
+
+test('a classification cached before letter codes were read still matches by its service text', () => {
+  assert.equal(codeFromService('H0001 SUD screen'), 'H0001');
+  assert.equal(codeFromService('h0001'), 'H0001');
+  assert.equal(codeFromService('90791 Psychiatric diagnostic evaluation'), '90791');
+  assert.equal(codeFromService(''), null);
+  // Cached by the earlier five-digit reader: cpt null, service kept, no "assessment" word.
+  const cached = { patientId: 'synthetic', cpt: null, service: 'H0001 SUD screen', type: 'Therapy Session', isIntake: false, isTelehealth: false, clinician: 'Stacy Gardea' };
+  assert.equal(matchRule(cached), sud);
+  assert.equal(matchRule({ ...cached, clinician: 'Laura Cain' }), null);
+  // A code already on the entry wins over the service text, and old intake entries behave as before.
+  assert.equal(matchRule(appointment({ cpt: '90791', service: 'H0001', isTelehealth: true, clinician: 'Stacy Gardea' })), intake);
+  assert.equal(matchRule({ patientId: 'synthetic', cpt: null, service: '', type: 'Therapy Intake', isIntake: true, isTelehealth: true, clinician: 'Stacy Gardea' }), intake);
 });
