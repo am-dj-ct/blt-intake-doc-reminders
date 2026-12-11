@@ -1,21 +1,35 @@
 # BLT Intake Doc Reminders
 
-Reminds front desk (Armaan) to collect the **SOD** and **GAINSS** from clients before **virtual/telehealth intakes** in TherapyNotes, escalates if they're still missing close to the session, and confirms to the treating therapist once both land.
+Reminds front desk (Armaan) to collect required paperwork before selected appointments, escalates close to the session, and confirms to the clinician when the required documents are present.
 
-In-person intakes are skipped — those forms get collected at the visit.
+## Appointment rules
+
+Edit `APPOINTMENT_RULES` in `config.js`. Each rule declares a stable `id`, `enabled`, popup `cpt`, `clinicians` (null means any), `telehealthOnly`, appointment `label`, and `requiredDocs`.
+
+| Appointment | Match | Required documents | Status |
+| --- | --- | --- | --- |
+| Normal intake | 90791, any clinician, telehealth only | SOD + GAINSS | Enabled |
+| Psychiatric evaluation | 90792, Laura Cain, any modality | Laura's own SOD only | Enabled |
+| SUD assessment | Stacy Gardea, any modality, CPT not yet confirmed | SOD + GAINSS | Disabled |
+
+90792 appointments never use the generic intake rule, even when labeled “Psychiatry Intake.” Telehealth 90792 appointments previously received the generic SOD + GAINSS reminder; Laura's now require her own SOD only, and her in-person evaluations qualify too. A SOD for another clinician does not count for Laura. A missing CPT can use intake type text as the normal intake fallback; a known different CPT cannot.
+
+Stacy's rule stays switched off until her assessment CPT is confirmed from the first schedule read. The appointment cache now retains clinician, popup service label and type alongside CPT so that discovery does not require guessing. Old cache entries without a service label are refreshed on the next schedule read. After confirmation, set the CPT and enable her rule. Laura's commented consent slot supports a later form by adding its name to `requiredDocs` and its description to `documentDefinitions`.
+
+Normal intake ledger keys stay unchanged. New appointment kinds use separate stage namespaces, so their reminders cannot collide with intake reminders. Existing staff mailbox validation still runs before Graph sends.
 
 ## How it works
 
 Runs hourly (7am–8pm) on the Mac. Each run:
 
 1. **Scrape schedule** — logs into TherapyNotes (Playwright + system Chrome), reads today + tomorrow's day view across all clinicians.
-2. **Find virtual intakes** — takes every scheduled appointment in the next 30h, opens each appointment's editor popup and keeps the ones that are **CPT 90791 / "Therapy Intake"** *and* have the **Telehealth** box checked. The grid bubble's own wording ("Virtual", "Video") is never used to decide: until 2026-11-12 it was a pre-filter, and a telehealth intake whose bubble carried none of those words was never opened and never reminded. Classifications are cached (`data/appts.json`) so repeat runs don't re-open popups.
-3. **Check the chart** — opens each intake patient's **Documents** tab, reads the document list, and asks **Azure OpenAI** (BAA-covered) whether a SOD and a GAINSS are present. The LLM handles naming variation, typos, and clinician-name prefixes (e.g. a SOD titled "Thomas Matsyik SOD").
+2. **Match appointment rules** — takes every scheduled appointment in the next 30h, opens each appointment's editor popup and matches them against the rules above using popup CPT, clinician and the **Telehealth** checkbox. The grid bubble's own wording ("Virtual", "Video") is never used to decide: until 2026-11-12 it was a pre-filter, and a telehealth intake whose bubble carried none of those words was never opened and never reminded. Classifications are cached (`data/appts.json`) so repeat runs don't re-open popups.
+3. **Check the chart** — opens each intake patient's **Documents** tab, reads the document list, and asks **Azure OpenAI** (BAA-covered) whether the matched rule's required documents are present. The LLM handles naming variation, typos, and clinician-name prefixes (e.g. a SOD titled "Thomas Matsyik SOD").
    A "missing" answer is only made when the read can be trusted. If the run is logged in as `bltj` (narrowed view: it cannot open every clinician's charts) or the Documents list never rendered, the intake is logged `docs: unverified`, no nag or escalation is sent, nothing is written to the ledger, and the next hourly run decides. Documents found still count as proof (confirm still sends). `data/status/latest.json` carries `unverifiedCount`, and the 9 PM watcher counts such a run as not clean.
 4. **Act** (one email max per appointment + stage, tracked in `data/sent.json`):
    - **nag** — docs missing, >3h before start → email **frontdesk@**
-   - **escalation** — docs missing, ≤3h before start → email **frontdesk@**, cc **jesse@**
-   - **confirm** — both docs present → email the **therapist**, cc **frontdesk@**
+   - **escalation** — docs missing, ≤3h before start → email **frontdesk@**, cc **jesse@**; new appointment kinds also send to the treating clinician
+   - **confirm** — all required docs present → email the **therapist**, cc **frontdesk@**
 
 ## HIPAA / BAA
 

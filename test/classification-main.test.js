@@ -11,7 +11,7 @@ test('isolated CLI persists service-day red and finishes digest decision and tea
   t.after(() => fs.rmSync(root, { recursive: true, force: true }));
   fs.mkdirSync(path.join(root, 'lib'));
   fs.mkdirSync(path.join(root, 'data/status'), { recursive: true });
-  for (const file of ['index.js', 'config.js', 'lib/ledger.js', 'lib/templates.js', 'lib/finish-run.js', 'lib/director-rollup.js', 'lib/classification-state.js']) {
+  for (const file of ['index.js', 'config.js', 'lib/appointment-rules.js', 'lib/ledger.js', 'lib/templates.js', 'lib/finish-run.js', 'lib/director-rollup.js', 'lib/classification-state.js']) {
     fs.copyFileSync(path.join(__dirname, '..', file), path.join(root, file));
   }
   fs.writeFileSync(path.join(root, 'data/status/latest.json'), JSON.stringify({
