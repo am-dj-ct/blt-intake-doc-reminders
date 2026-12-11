@@ -2,7 +2,7 @@
 const test = require('node:test');
 const assert = require('node:assert/strict');
 const { APPOINTMENT_RULES: rules, FRONTDESK, SENDER, CLINICIAN_EMAILS } = require('../config');
-const { matchRule, missingDocuments, reminderKey } = require('../lib/appointment-rules');
+const { matchRule, missingDocuments, reminderKey, codeFromService } = require('../lib/appointment-rules');
 const { dispatch, appointmentDecision } = require('../index');
 const { classifyDocs } = require('../lib/classify');
 const ledger = require('../lib/ledger');
@@ -158,4 +158,18 @@ for (const code of ['90792', 'h0001', 'H0001']) test('popup classification retai
   assert.equal(result.cpt, code.toUpperCase());
   assert.equal(result.service, code + ' Psychiatry Evaluation');
   assert.equal(result.type, 'Psychiatry Intake');
+});
+
+test('a classification cached before letter codes were read still matches by its service text', () => {
+  assert.equal(codeFromService('H0001 SUD screen'), 'H0001');
+  assert.equal(codeFromService('h0001'), 'H0001');
+  assert.equal(codeFromService('90791 Psychiatric diagnostic evaluation'), '90791');
+  assert.equal(codeFromService(''), null);
+  // Cached by the earlier five-digit reader: cpt null, service kept, no "assessment" word.
+  const cached = { patientId: 'synthetic', cpt: null, service: 'H0001 SUD screen', type: 'Therapy Session', isIntake: false, isTelehealth: false, clinician: 'Stacy Gardea' };
+  assert.equal(matchRule(cached), sud);
+  assert.equal(matchRule({ ...cached, clinician: 'Laura Cain' }), null);
+  // A code already on the entry wins over the service text, and old intake entries behave as before.
+  assert.equal(matchRule(appointment({ cpt: '90791', service: 'H0001', isTelehealth: true, clinician: 'Stacy Gardea' })), intake);
+  assert.equal(matchRule({ patientId: 'synthetic', cpt: null, service: '', type: 'Therapy Intake', isIntake: true, isTelehealth: true, clinician: 'Stacy Gardea' }), intake);
 });
