@@ -7,11 +7,10 @@
 //      the grid bubble says about its format. The bubble's "Virtual"/"Video"
 //      wording is not reliable: on 2026-11-10 a telehealth intake carried no
 //      such word, was never opened, and no reminder went out.
-//   3. Classify each (popup: CPT 90791 + Telehealth checkbox + patient id),
+//   3. Match configured rules (popup CPT + clinician + Telehealth + patient id),
 //      cached so repeat runs don't re-open popups. The popup's Telehealth
 //      checkbox is the only modality signal that decides anything.
-//   4. For each virtual intake, read the chart's Documents and ask Azure OpenAI
-//      whether the SOD and GAINSS are present.
+//   4. Read matched charts and ask Azure OpenAI about each rule's required forms.
 //   5. State machine, one email max per (patient+appt+stage) via the ledger:
 //        - nag        : docs missing, > ESCALATION_HOURS before start  -> frontdesk@
 //        - escalation : docs missing, within ESCALATION_HOURS of start -> frontdesk@, cc jesse@
@@ -33,10 +32,11 @@ const { classifyDocs } = require('./lib/classify');
 const { sendEmail } = require('./lib/send');
 const templates = require('./lib/templates');
 const ledger = require('./lib/ledger');
+const { matchRule, missingDocuments, reminderKey } = require('./lib/appointment-rules');
 const { loadBroker } = require('./lib/account-broker');
 const tnAccountSession = require('./lib/tn-account-session');
 const {
-  SENDER, FRONTDESK, ALWAYS_CC, CLINICIAN_EMAILS,
+  SENDER, FRONTDESK, ALWAYS_CC, CLINICIAN_EMAILS, APPOINTMENT_RULES,
   WINDOW_HOURS, ESCALATION_HOURS, ZERO_INTAKE_ALERT_DAYS, DIGEST_HOUR,
 } = require('./config');
 
@@ -383,7 +383,8 @@ async function dispatch(stage, it, now, sent, opts, deps = {}) {
   // Identity is the client, not it.patientId: see lib/ledger.js's header for
   // why keying on the TN patient id let the same intake occasion double-send
   // on 2026-09-28.
-  const k = ledgerLib.key(it.client, apptISO, stage);
+  const rule = it.rule || APPOINTMENT_RULES[0];
+  const k = reminderKey(ledgerLib, it.client, apptISO, stage, rule);
   if (sent.has(k) && !opts.force) { console.log(`  [skip] ${stage} — already sent for ${it.client}`); return 'already-sent'; }
 
   const apptHuman = humanAppt(it.start, now);
@@ -391,19 +392,24 @@ async function dispatch(stage, it, now, sent, opts, deps = {}) {
   let to, cc = [], msg;
   if (stage === 'nag') {
     to = FRONTDESK;
-    msg = templates.nag({ client: it.client, clinicianName: it.clinician, apptHuman, missing: it.missing });
+    msg = templates.nag({ client: it.client, clinicianName: it.clinician, apptHuman, rule, missing: it.missing });
   } else if (stage === 'escalation') {
     to = FRONTDESK;
-    msg = templates.escalation({ client: it.client, clinicianName: it.clinician, apptHuman, missing: it.missing, hoursLeft });
+    if (rule.id !== 'intake') {
+      const clinicianEmail = CLINICIAN_EMAILS[it.clinician];
+      if (!clinicianEmail) throw new Error('No mapped clinician email for appointment escalation');
+      to = [FRONTDESK, clinicianEmail];
+    }
+    msg = templates.escalation({ client: it.client, clinicianName: it.clinician, apptHuman, rule, missing: it.missing, hoursLeft });
   } else { // confirm
     const tEmail = CLINICIAN_EMAILS[it.clinician];
     if (!tEmail) {
       console.log(`  [warn] no email mapped for clinician "${it.clinician}" — sending confirm to front desk for forwarding`);
       to = FRONTDESK;
-      msg = templates.confirm({ client: it.client, clinicianName: it.clinician, apptHuman, needsForwarding: true });
+      msg = templates.confirm({ client: it.client, clinicianName: it.clinician, apptHuman, rule, needsForwarding: true });
     } else {
       to = tEmail; cc = [FRONTDESK];
-      msg = templates.confirm({ client: it.client, clinicianName: it.clinician, apptHuman });
+      msg = templates.confirm({ client: it.client, clinicianName: it.clinician, apptHuman, rule });
     }
   }
 
@@ -416,7 +422,7 @@ async function dispatch(stage, it, now, sent, opts, deps = {}) {
     catch (e) { rollupError = e; }
   }
   const directorCc = stage === 'escalation' || rollupError ? [SENDER] : [];
-  cc = [...new Set([...cc, ...ALWAYS_CC, ...directorCc])].filter(a => a !== to);
+  cc = [...new Set([...cc, ...ALWAYS_CC, ...directorCc])].filter(a => !(Array.isArray(to) ? to : [to]).includes(a));
 
   let { subject } = msg;
   if (opts.test) { to = SENDER; cc = []; subject = `[TEST] ${subject}`; }
@@ -502,14 +508,14 @@ function selectCandidates(grid, ymd, now, windowEnd) {
     .filter(a => a.start && a.status === 'scheduled' && a.start > now && a.start <= windowEnd);
 }
 
-// 'virtual'   -> intake with the Telehealth box checked: remind.
+// 'virtual'   -> eligible for reminders (legacy status label; includes psych in person).
 // 'in_person' -> intake without it: skipped by design (forms are collected at
 //                the visit), but counted so a quiet streak can tell "no intakes
 //                at all" from "intakes exist, none telehealth".
 // null        -> not an intake, or the popup could not be read.
 function intakeVerdict(cls) {
-  if (!cls || !cls.isIntake || !cls.patientId) return null;
-  return cls.isTelehealth ? 'virtual' : 'in_person';
+  if (matchRule(cls)) return 'virtual';
+  return matchRule(cls, APPOINTMENT_RULES, { ignoreModality: true }) ? 'in_person' : null;
 }
 
 // Count distinct candidate-bearing service dates since the last detected intake
@@ -651,20 +657,25 @@ async function main() {
         // duplicate-send bug in the ledger key (see lib/ledger.js).
         const key = `${a.client}|${a.start.toISOString()}`;
         let cls = cache[key];
-        if (!cls) {
+        if (!cls || cls.service === undefined) {
           cls = await tn.classifyAppointment(page, a.aria);
           if (cls) cache[key] = cls;
         }
+        if (cls) {
+          cls = { ...cls, clinician: a.clinician };
+          cache[key] = cls;
+        }
+        const rule = matchRule(cls);
         const verdict = intakeVerdict(cls);
         if (verdict === 'virtual') {
-          intakes.push({ clinician: a.clinician, client: a.client, start: a.start, patientId: cls.patientId });
+          intakes.push({ clinician: a.clinician, client: a.client, start: a.start, patientId: cls.patientId, rule });
         } else if (verdict === 'in_person') {
           inPersonIntakeCount += 1;
         }
       }
     }
     saveCache(cache, now);
-    console.log(`\nVirtual intakes in window: ${intakes.length} (in-person intakes skipped: ${inPersonIntakeCount})`);
+    console.log(`\nReminder appointments in window: ${intakes.length} (in-person intakes skipped: ${inPersonIntakeCount})`);
     const scrapeHealth = runHealthVerdict(gridByDay);
     const classification = classificationSignal({
       candidateServiceDays,
@@ -691,15 +702,14 @@ async function main() {
     let unverifiedCount = 0;
     for (const it of intakes) {
       const rows = await tn.getDocumentTitles(page, it.patientId);
-      const { hasSOD, hasGAINSS } = rows === null || rows === undefined
+      const docClassification = rows === null || rows === undefined
         ? { hasSOD: false, hasGAINSS: false }
-        : await classifyDocs(rows);
-      const missing = [];
-      if (!hasSOD) missing.push('SOD');
-      if (!hasGAINSS) missing.push('GAINSS');
+        : await classifyDocs(rows, it.rule);
+      const { hasSOD, hasGAINSS } = docClassification;
+      const missing = missingDocuments(docClassification, it.rule);
       const decision = appointmentDecision(it, missing, opts, now);
       const unverifiedReason = unverifiedMissingReason({ rows, missing, account: session.account });
-      results.push({ client: it.client, clinician: it.clinician, start: it.start, hasSOD, hasGAINSS, unverified: Boolean(unverifiedReason) });
+      results.push({ client: it.client, clinician: it.clinician, start: it.start, hasSOD, hasGAINSS, unverified: Boolean(unverifiedReason), rule: it.rule, docClassification });
       if (unverifiedReason) {
         // Loud, and never a "missing" claim: no nag, no escalation, nothing
         // written to the ledger, so the next run decides it. Nothing waits.
@@ -747,7 +757,7 @@ async function main() {
           ranAt, dateLabel,
           intakes: today.map(r => ({
             time: r.start.toLocaleTimeString('en-US', { hour: 'numeric', minute: '2-digit' }),
-            client: r.client, clinician: r.clinician, hasSOD: r.hasSOD, hasGAINSS: r.hasGAINSS, unverified: r.unverified,
+            client: r.client, clinician: r.clinician, hasSOD: r.hasSOD, hasGAINSS: r.hasGAINSS, unverified: r.unverified, rule: r.rule, docClassification: r.docClassification,
           })),
         });
         const reportPath = path.join(__dirname, 'data', 'digests', `${todayYmd}.html`);

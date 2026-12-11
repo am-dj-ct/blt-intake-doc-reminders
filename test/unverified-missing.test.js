@@ -41,18 +41,18 @@ test('the local digest never shows an unverified read as a miss', () => {
     { time: '1:00 PM', client: 'Synthetic A', clinician: 'C', hasSOD: false, hasGAINSS: false, unverified: true },
     { time: '2:00 PM', client: 'Synthetic B', clinician: 'C', hasSOD: false, hasGAINSS: false, unverified: false },
   ] });
-  assert.match(html, /Synthetic A<\/b> \(C\) — not verified this run/);
-  assert.match(html, /Synthetic B<\/b> \(C\) — SOD ✗ &middot; GAINSS ✗/);
+  assert.match(html, /Synthetic A<\/b> \(C\) - not verified this run/);
+  assert.match(html, /Synthetic B<\/b> \(C\) - SOD ✗ &middot; GAINSS ✗/);
 });
 
 // Runs the real index.js with a synthetic TherapyNotes, one intake at 14:00,
 // "now" 13:00 (escalation window), and a send stub that records instead of mailing.
-function runJob(t, { account, rows }) {
+function runJob(t, { account, rows, psych = false }) {
   const root = fs.mkdtempSync(path.join(os.tmpdir(), 'intake-unverified-'));
   t.after(() => fs.rmSync(root, { recursive: true, force: true }));
   fs.mkdirSync(path.join(root, 'lib'));
   fs.mkdirSync(path.join(root, 'data/status'), { recursive: true });
-  for (const file of ['index.js', 'config.js', 'lib/ledger.js', 'lib/templates.js', 'lib/finish-run.js', 'lib/director-rollup.js', 'lib/classification-state.js']) {
+  for (const file of ['index.js', 'config.js', 'lib/appointment-rules.js', 'lib/ledger.js', 'lib/templates.js', 'lib/finish-run.js', 'lib/director-rollup.js', 'lib/classification-state.js']) {
     fs.copyFileSync(path.join(__dirname, '..', file), path.join(root, file));
   }
   fs.writeFileSync(path.join(root, 'preload.js'), `
@@ -66,8 +66,8 @@ function runJob(t, { account, rows }) {
           parseApptStart: (d, time) => new Date(d + 'T' + time + ':00Z'),
           launch: async () => ({ page: {} }),
           gotoDay: async (_page, d) => { day = d; return { ok: true, coverageOk: true }; },
-          scrapeDayGrid: async () => day === '2099-09-28' ? [{ client: 'Synthetic Client', clinician: 'Synthetic Clinician', time: '14:00', aria: 'synthetic', status: 'scheduled' }] : [],
-          classifyAppointment: async () => ({ isIntake: true, isTelehealth: true, patientId: 'syntheticPatient' }),
+          scrapeDayGrid: async () => day === '2099-09-28' ? [{ client: 'Synthetic Client', clinician: ${JSON.stringify(psych ? 'Laura Cain' : 'Synthetic Clinician')}, time: '14:00', aria: 'synthetic', status: 'scheduled' }] : [],
+          classifyAppointment: async () => ({ cpt: ${JSON.stringify(psych ? '90792' : '90791')}, type: ${JSON.stringify(psych ? 'Psychiatry Intake' : 'Therapy Intake')}, service: 'Synthetic service label', isIntake: true, isTelehealth: ${!psych}, patientId: 'syntheticPatient' }),
           getDocumentTitles: async () => ${JSON.stringify(rows)},
         };
         if (request === './lib/account-broker') return { loadBroker: () => ({ withPreWorkAccountFailover: async fn => fn() }) };
@@ -79,7 +79,7 @@ function runJob(t, { account, rows }) {
           ensureLoginAndIdentity: async () => {},
           cleanupAndRelease: async () => ({ confirmed: true }),
         };
-        if (request === './lib/classify') return { classifyDocs: async r => ({ hasSOD: r.length > 0, hasGAINSS: r.length > 1 }) };
+        if (request === './lib/classify') return { classifyDocs: async (r, rule) => { if (rule.id !== ${JSON.stringify(psych ? 'psych-eval' : 'intake')}) throw new Error('Wrong classifier rule'); return { hasSOD: r.length > 0, hasGAINSS: r.length > 1 }; } };
         if (request === './lib/send') return { sendEmail: async m => { fs.appendFileSync(path.join(root, 'sends'), m.subject + '\\n'); } };
       }
       return original.call(this, request, parent, isMain);
@@ -93,6 +93,7 @@ function runJob(t, { account, rows }) {
     result,
     sends: fs.existsSync(sendsFile) ? fs.readFileSync(sendsFile, 'utf8').trim().split('\n') : [],
     ledger: fs.existsSync(path.join(root, 'data/sent.json')) ? JSON.parse(fs.readFileSync(path.join(root, 'data/sent.json'))).sent.filter(k => !k.endsWith('#digest')) : [],
+    cache: JSON.parse(fs.readFileSync(path.join(root, 'data/appts.json'))),
     status: JSON.parse(fs.readFileSync(path.join(root, 'data/status/latest.json'))),
   };
 }
@@ -135,4 +136,25 @@ test('control: documents found on the narrowed-view account still confirm', t =>
   assert.equal(result.status, 0, result.stderr);
   assert.equal(sends.length, 1);
   assert.match(sends[0], /Intake docs received/);
+});
+
+
+test('real application flow: Laura in person confirms with her SOD alone and caches staff/service metadata', t => {
+  const { result, sends, cache } = runJob(t, { account: 'blta', rows: ['Laura Cain SOD'], psych: true });
+  assert.equal(result.status, 0, result.stderr);
+  assert.equal(sends.length, 1);
+  assert.match(sends[0], /psychiatric evaluation docs received/);
+  const entry = Object.values(cache)[0];
+  assert.equal(entry.clinician, 'Laura Cain');
+  assert.equal(entry.cpt, '90792');
+  assert.equal(entry.service, 'Synthetic service label');
+  assert.equal(entry.type, 'Psychiatry Intake');
+});
+
+test('real application flow: Laura unverified SOD sends no missing claim', t => {
+  const { result, sends, ledger, status } = runJob(t, { account: 'bltj', rows: [], psych: true });
+  assert.equal(result.status, 0, result.stderr);
+  assert.deepEqual(sends, []);
+  assert.deepEqual(ledger, []);
+  assert.equal(status.unverifiedCount, 1);
 });

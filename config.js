@@ -55,6 +55,24 @@ const TN_PATIENTS_EDIT_URL = 'https://www.therapynotes.com/app/patients/edit/';
 // read from the appointment popup's Service Code <select>.
 const INTAKE_CPT = '90791';
 
+// ---- Appointment rules ----
+// CPT comes from the popup, clinicians from the schedule header. null means any clinician.
+const APPOINTMENT_RULES = [
+  { id: 'intake', enabled: true, cpt: INTAKE_CPT, clinicians: null,
+    telehealthOnly: true, label: 'virtual intake', requiredDocs: ['SOD', 'GAINSS'] },
+  { id: 'psych-eval', enabled: true, cpt: '90792', clinicians: ['Laura Cain'],
+    telehealthOnly: false, label: 'psychiatric evaluation', requiredDocs: ['SOD'],
+    sodClinician: 'Laura Cain',
+    // Future telehealth/medication consent (config only): add 'MedicationConsent'
+    // to requiredDocs and uncomment its definition after the title is confirmed.
+    // documentDefinitions: { MedicationConsent: 'Signed telehealth/medication consent' },
+  },
+  { id: 'sud-assessment', enabled: false, cpt: null, clinicians: ['Stacy Gardea'],
+    telehealthOnly: false, label: 'SUD assessment', requiredDocs: ['SOD', 'GAINSS'] },
+  // TODO: Confirm Stacy's assessment CPT from the first schedule read's cache
+  // (clinician, cpt, service and type), then set cpt and enabled: true above.
+];
+
 // ---- Document detection ----
 // A chart "has" a form when any document/note title on the Documents tab
 // matches. Observed titles: "<Client Name> SOD" (DOCX) and "GAINSS" (PDF).
@@ -87,6 +105,7 @@ module.exports = {
   TN_SCHEDULING_URL,
   TN_PATIENTS_EDIT_URL,
   INTAKE_CPT,
+  APPOINTMENT_RULES,
   DOC_PATTERNS,
   WINDOW_HOURS,
   ESCALATION_HOURS,

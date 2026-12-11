@@ -21,7 +21,7 @@ const FAKE = [
 test('the daily status email is gone: no template, no recipient, no sentinel@ address in code', () => {
   assert.strictEqual(templates.digestStatus, undefined);
   assert.strictEqual(config.DIGEST_TO, undefined);
-  for (const rel of ['index.js', 'config.js', 'lib/templates.js', 'lib/send.js']) {
+  for (const rel of ['index.js', 'config.js', 'lib/appointment-rules.js', 'lib/templates.js', 'lib/send.js']) {
     const src = fs.readFileSync(path.join(ROOT, rel), 'utf8');
     assert.ok(!/sentinel@/i.test(src.replace(/^\s*\/\/.*$/gm, '')), `${rel} must not address sentinel@ in code`);
   }
