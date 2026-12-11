@@ -11,13 +11,22 @@ export TN_ACCOUNT=blta
 repo="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 node_bin="/opt/homebrew/opt/node@22/bin/node"
 
+dry_run=0
+for arg in "$@"; do [[ "$arg" == "--dry-run" ]] && dry_run=1; done
+sentinel_enabled=0
+if [[ "$dry_run" == "0" && "$repo" == "/Users/alexmercer/blt-intake-doc-reminders" ]]; then
+  sentinel_enabled=1
+fi
+status_name=latest.json
+if [[ "$dry_run" == "1" ]]; then status_name=dry-run.json; fi
+
 # Re-enter the complete wrapper under a detached process-group supervisor.
 # This covers slot capture, the TherapyNotes browser, cleanup, and the final
 # Sentinel check-in. On timeout the supervisor kills the whole group, writes a
 # red status artifact, and exits 124 so launchd can start the next hourly run.
 if [[ "${BLT_INTAKE_DOC_REMINDERS_TIMEOUT_CHILD:-}" != "1" ]]; then
   timeout_seconds=1800
-  timeout_status_path="$repo/data/status/latest.json"
+  timeout_status_path="$repo/data/status/$status_name"
   dry_run_timeout_seam=0
   for arg in "$@"; do [[ "$arg" == "--dry-run" ]] && dry_run_timeout_seam=1; done
   if [[ "$dry_run_timeout_seam" == "1" && -n "${BLT_INTAKE_DOC_REMINDERS_JOB_OVERRIDE:-}" ]]; then
@@ -43,14 +52,21 @@ unset BLT_INTAKE_DOC_REMINDERS_TIMEOUT_CHILD
 SENTINEL_ITEM="idr-hourly-reminders"
 SENTINEL_NODE="$node_bin"
 # shellcheck source=scripts/sentinel-v5/checkin-lib.sh
-source "$repo/scripts/sentinel-v5/checkin-lib.sh"
-sentinel_capture_invocation "$SENTINEL_ITEM"
+if [[ "$sentinel_enabled" == "1" ]]; then
+  source "$repo/scripts/sentinel-v5/checkin-lib.sh"
+  sentinel_capture_invocation "$SENTINEL_ITEM"
+fi
 
 # Side channel for the "degraded" verdict: index.js writes one word here when
 # the run finished (exit 0) but could not fully trust its own scrape (a day
 # failed to load or the clinician view was still filtered). Zero intakes on a
 # quiet day is NOT degraded — that is green by design.
-health_file="$(mktemp 2>/dev/null || true)"
+if [[ "$sentinel_enabled" == "1" ]]; then
+  health_file="$(mktemp 2>/dev/null || true)"
+else
+  mkdir -p "$repo/data/status"
+  health_file="$(mktemp "$repo/data/status/health.XXXXXX" 2>/dev/null || true)"
+fi
 if [[ -n "$health_file" ]]; then
   export BLT_INTAKE_DOC_REMINDERS_HEALTH_FILE="$health_file"
 fi
@@ -82,9 +98,6 @@ run_job() {
 # Test seam for the sentinel smoke test ONLY: substitute the job body with a
 # synthetic script. Honored solely when this wrapper is itself invoked with
 # --dry-run, so it can never stand in for a real (sending) run.
-dry_run=0
-for arg in "$@"; do [[ "$arg" == "--dry-run" ]] && dry_run=1; done
-
 rc=0
 if [[ -n "${BLT_INTAKE_DOC_REMINDERS_JOB_OVERRIDE:-}" && "$dry_run" == "1" ]]; then
   "$BLT_INTAKE_DOC_REMINDERS_JOB_OVERRIDE" "$@" || rc=$?
@@ -98,15 +111,17 @@ if [[ -n "$health_file" && -s "$health_file" ]]; then
 fi
 if [[ -n "$health_file" ]]; then rm -f "$health_file"; fi
 
-if [[ "$rc" != "0" ]]; then
-  # Attestation refusal (64/65), TN login/scrape failure, send failure, crash.
-  sentinel_checkin "$SENTINEL_ITEM" red job_failed "$SENTINEL_AT" "$SENTINEL_SLOT"
-elif [[ "$health" == "red" ]]; then
-  sentinel_checkin "$SENTINEL_ITEM" red job_failed "$SENTINEL_AT" "$SENTINEL_SLOT"
-elif [[ "$health" == "degraded" ]]; then
-  sentinel_checkin "$SENTINEL_ITEM" yellow degraded "$SENTINEL_AT" "$SENTINEL_SLOT"
-else
-  sentinel_checkin "$SENTINEL_ITEM" green ok "$SENTINEL_AT" "$SENTINEL_SLOT"
+if [[ "$sentinel_enabled" == "1" ]]; then
+  if [[ "$rc" != "0" ]]; then
+    # Attestation refusal (64/65), TN login/scrape failure, send failure, crash.
+    sentinel_checkin "$SENTINEL_ITEM" red job_failed "$SENTINEL_AT" "$SENTINEL_SLOT"
+  elif [[ "$health" == "red" ]]; then
+    sentinel_checkin "$SENTINEL_ITEM" red job_failed "$SENTINEL_AT" "$SENTINEL_SLOT"
+  elif [[ "$health" == "degraded" ]]; then
+    sentinel_checkin "$SENTINEL_ITEM" yellow degraded "$SENTINEL_AT" "$SENTINEL_SLOT"
+  else
+    sentinel_checkin "$SENTINEL_ITEM" green ok "$SENTINEL_AT" "$SENTINEL_SLOT"
+  fi
 fi
 
 exit "$rc"

@@ -62,7 +62,7 @@ test("actual CLI lifecycle writes ok status and exits despite abandoned browser 
     assert.match(result.stdout, /\[work-complete\] status=ok/);
     assert.match(result.stdout, /Done\. durationMs=\d+ lockReleased=true/);
     assert.equal(fs.existsSync(lock), false);
-    const status = JSON.parse(fs.readFileSync(path.join(dir, "data", "status", "latest.json")));
+    const status = JSON.parse(fs.readFileSync(path.join(dir, "data", "status", "dry-run.json")));
     assert.equal(status.outcome, "ok");
     assert.equal(status.workCompleted, true);
     assert.equal(status.lockReleased, true);
