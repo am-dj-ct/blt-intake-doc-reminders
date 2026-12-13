@@ -47,7 +47,7 @@ test('the local digest never shows an unverified read as a miss', () => {
 
 // Runs the real index.js with a synthetic TherapyNotes, one intake at 14:00,
 // "now" 13:00 (escalation window), and a send stub that records instead of mailing.
-function runJob(t, { account, rows, psych = false, dryRun = false, stacy = false, overlap = false }) {
+function runJob(t, { account, rows, psych = false, dryRun = false, stacy = false, overlap = false, psychCode = '90792' }) {
   const root = fs.mkdtempSync(path.join(os.tmpdir(), 'intake-unverified-'));
   t.after(() => fs.rmSync(root, { recursive: true, force: true }));
   fs.mkdirSync(path.join(root, 'lib'));
@@ -69,7 +69,7 @@ function runJob(t, { account, rows, psych = false, dryRun = false, stacy = false
           launch: async () => ({ page: {} }),
           gotoDay: async (_page, d) => { day = d; return { ok: true, coverageOk: true }; },
           scrapeDayGrid: async () => day === '2099-09-28' ? [{ client: 'Synthetic Client', clinician: ${JSON.stringify(stacy ? 'Stacy Gardea' : psych ? 'Laura Cain' : 'Synthetic Clinician')}, time: '14:00', aria: 'synthetic', status: 'scheduled' }] : [],
-          classifyAppointment: async () => ({ cpt: ${JSON.stringify(stacy && !overlap ? 'h0001' : psych ? '90792' : '90791')}, type: ${JSON.stringify(psych ? 'Psychiatry Intake' : 'Therapy Intake')}, service: ${JSON.stringify(overlap ? 'Assessment' : 'Synthetic service label')}, isIntake: true, isTelehealth: ${!psych && (!stacy || overlap)}, patientId: 'syntheticPatient' }),
+          classifyAppointment: async () => ({ cpt: ${JSON.stringify(stacy && !overlap ? 'h0001' : psych ? psychCode : '90791')}, type: ${JSON.stringify(psych ? 'Psychiatry Intake' : 'Therapy Intake')}, service: ${JSON.stringify(overlap ? 'Assessment' : 'Synthetic service label')}, isIntake: true, isTelehealth: ${!psych && (!stacy || overlap)}, patientId: 'syntheticPatient' }),
           getDocumentTitles: async () => ${JSON.stringify(rows)},
         };
         if (request === './lib/account-broker') return { loadBroker: () => ({ withPreWorkAccountFailover: async fn => fn() }) };
@@ -181,3 +181,40 @@ for (const overlap of [false, true]) test('Stacy application flow sends one stag
   assert.ok(sends[0].includes(overlap ? 'intake docs' : 'SUD assessment docs'));
   assert.ok(ledger[0].endsWith(overlap ? '#escalation' : '#sud-assessment:escalation'));
 });
+
+for (const psychCode of ['99204', '99205']) {
+  for (const rows of [[], ['Synthetic SOD']]) {
+    test(`${psychCode} isolated application sends exactly one correct stage with SOD-only policy: rows=${rows.length}`, t => {
+      const { result, sends, ledger, status, cache } = runJob(t, { account: 'blta', rows, psych: true, psychCode });
+      assert.equal(result.status, 0, result.stderr);
+      assert.equal(sends.length, 1);
+      assert.equal(ledger.length, 1);
+      assert.match(sends[0], rows.length ? /new patient visit docs received/ : /STILL MISSING new patient visit docs/);
+      assert.ok(ledger[0].endsWith(rows.length ? '#psych-eval:confirm' : '#psych-eval:escalation'));
+      assert.equal(status.virtualIntakeCount, 1);
+      assert.equal(status.health, 'green');
+      assert.equal(Object.values(cache)[0].cpt, psychCode);
+    });
+  }
+  test(`${psychCode} isolated dry run leaves mail, ledger and latest status unchanged`, t => {
+    const { result, sends, ledger, latest, status } = runJob(t, {
+      account: 'blta', rows: [], psych: true, psychCode, dryRun: true,
+    });
+    assert.equal(result.status, 0, result.stderr);
+    assert.deepEqual(sends, []);
+    assert.deepEqual(ledger, []);
+    assert.equal(latest, '{"proof":"unchanged"}');
+    assert.equal(status.phase, 'finished');
+    assert.equal(status.lockReleased, true);
+    assert.equal(status.virtualIntakeCount, 1);
+    assert.match(result.stdout, /\[DRY\] escalation/);
+    assert.match(result.stdout, /new patient visit/);
+  });
+  test(`${psychCode} isolated unreadable account withholds missing claims`, t => {
+    const { result, sends, ledger, status } = runJob(t, { account: 'bltj', rows: [], psych: true, psychCode });
+    assert.equal(result.status, 0, result.stderr);
+    assert.deepEqual(sends, []);
+    assert.deepEqual(ledger, []);
+    assert.equal(status.unverifiedCount, 1);
+  });
+}

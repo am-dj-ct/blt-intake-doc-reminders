@@ -57,21 +57,27 @@ const INTAKE_CPT = '90791';
 
 // ---- Appointment rules ----
 // CPT comes from the popup, clinicians from the schedule header. null means any clinician.
-const APPOINTMENT_RULES = [
-  { id: 'intake', enabled: true, cpt: INTAKE_CPT, clinicians: null,
-    telehealthOnly: true, label: 'virtual intake', requiredDocs: ['SOD', 'GAINSS'] },
-  { id: 'psych-eval', enabled: true, cpt: '90792', clinicians: ['Laura Cain'],
+const LAURA_PSYCH_RULE = { id: 'psych-eval', enabled: true, cpt: '90792', clinicians: ['Laura Cain'],
     telehealthOnly: false, label: 'psychiatric evaluation', requiredDocs: ['SOD'],
     sodClinician: 'Laura Cain',
     // Future telehealth/medication consent (config only): add 'MedicationConsent'
     // to requiredDocs and uncomment its definition after the title is confirmed.
     // documentDefinitions: { MedicationConsent: 'Signed telehealth/medication consent' },
-  },
+  };
+
+const APPOINTMENT_RULES = [
+  { id: 'intake', enabled: true, cpt: INTAKE_CPT, clinicians: null,
+    telehealthOnly: true, label: 'virtual intake', requiredDocs: ['SOD', 'GAINSS'] },
+  LAURA_PSYCH_RULE,
   { id: 'sud-assessment', enabled: true, cpt: 'H0001', serviceWord: 'assessment', clinicians: ['Stacy Gardea'],
     telehealthOnly: false, label: 'SUD assessment', requiredDocs: ['SOD', 'GAINSS'] },
   // Billie, Hub Office Ally copy, 2026-12-11: Stacy billed h0001. TN's code is
   // unknown; insurance claims have no H-code and Part 2 visits may be withheld.
   // Match H0001 OR the popup service/type word assessment; never grid bubbles.
+  // Share the ledger namespace so a corrected service code cannot resend a stage.
+  ...['99204', '99205'].map(cpt => ({
+    ...LAURA_PSYCH_RULE, cpt, label: 'new patient visit',
+  })),
 ];
 
 // ---- Document detection ----
