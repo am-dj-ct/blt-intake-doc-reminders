@@ -10,11 +10,14 @@ Edit `APPOINTMENT_RULES` in `config.js`. Each rule declares a stable `id`, `enab
 | --- | --- | --- | --- |
 | Normal intake | 90791, any clinician, telehealth only | SOD + GAINSS | Enabled |
 | Psychiatric evaluation | 90792, Laura Cain, any modality | Laura's own SOD only | Enabled |
+| New patient visit | 99204 or 99205, Laura Cain, any modality | Laura's own SOD only | Enabled |
 | SUD assessment | Stacy Gardea, any modality, H0001 or popup service/type word assessment | SOD + GAINSS | Enabled |
 
 90792 appointments never use the generic intake rule, even when labeled “Psychiatry Intake.” Telehealth 90792 appointments previously received the generic SOD + GAINSS reminder; Laura's now require her own SOD only, and her in-person evaluations qualify too. A SOD for another clinician does not count for Laura. A missing CPT can use intake type text as the normal intake fallback; a known different CPT cannot.
 
 Stacy's rule matches H0001 case-insensitively or the whole word assessment in the popup service/type. Billie confirmed lowercase h0001 in the Hub Office Ally copy on December 11; the TherapyNotes code remains unknown, insurance claims have no H-code, and Part 2 visits may be withheld. Ordinary 90791 telehealth intakes retain the first rule; one rule wins by list order. The appointment cache retains clinician, popup service label and type alongside CPT. Laura's commented consent slot supports a later form by adding its name to `requiredDocs` and its description to `documentDefinitions`.
+
+Laura's 99204 and 99205 visits use the same document policy, timing, recipients, and ledger namespace as 90792, with the label new patient visit. Changing between these service codes for the same appointment does not resend an already recorded stage.
 
 Normal intake ledger keys stay unchanged. New appointment kinds use separate stage namespaces, so their reminders cannot collide with intake reminders. Existing staff mailbox validation still runs before Graph sends.
 

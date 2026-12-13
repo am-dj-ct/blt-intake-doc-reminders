@@ -173,3 +173,39 @@ test('a classification cached before letter codes were read still matches by its
   assert.equal(matchRule(appointment({ cpt: '90791', service: 'H0001', isTelehealth: true, clinician: 'Stacy Gardea' })), intake);
   assert.equal(matchRule({ patientId: 'synthetic', cpt: null, service: '', type: 'Therapy Intake', isIntake: true, isTelehealth: true, clinician: 'Stacy Gardea' }), intake);
 });
+
+for (const cpt of ['99204', '99205']) {
+  test(`${cpt} matches only Laura in either modality, with her existing SOD policy`, async () => {
+    for (const isTelehealth of [true, false]) {
+      const rule = matchRule(appointment({ cpt, isTelehealth }));
+      assert.ok(rule);
+      assert.equal(rule.label, 'new patient visit');
+      assert.equal(rule.id, psych.id);
+      assert.deepEqual(rule.requiredDocs, psych.requiredDocs);
+      assert.equal(rule.sodClinician, psych.sodClinician);
+      assert.deepEqual(missingDocuments({ hasSOD: true, hasGAINSS: false }, rule), []);
+      assert.equal(rules.filter(candidate => matchRule(appointment({ cpt, isTelehealth }), [candidate])).length, 1);
+      assert.equal(matchRule(appointment({ cpt: null, service: `${cpt} Office Visit`, isTelehealth })), rule);
+      for (const clinician of Object.keys(CLINICIAN_EMAILS).filter(name => name !== 'Laura Cain')) {
+        assert.equal(matchRule(appointment({ cpt, clinician, isTelehealth })), null);
+      }
+      for (const stage of ['nag', 'escalation', 'confirm']) {
+        const iso = '2099-01-01T18:00:00.000Z';
+        const priorKey = reminderKey(ledger, 'Synthetic Client', iso, stage, psych);
+        assert.equal(reminderKey(ledger, 'Synthetic Client', iso, stage, rule), priorKey);
+        assert.equal(await dispatch(stage, {
+          client: 'Synthetic Client', clinician: 'Laura Cain', start: new Date(iso), rule,
+        }, new Date(), new Set([priorKey]), {}, {
+          sendEmail: async () => { throw new Error('must not resend after code correction'); },
+          ledger: { key: ledger.key },
+        }), 'already-sent');
+        const msg = templates[stage]({ rule, client: 'Synthetic Client', clinicianName: 'Laura Cain',
+          apptHuman: 'tomorrow at 1 PM', missing: ['SOD'], hoursLeft: 2 });
+        assert.match(msg.subject + msg.html, /new patient visit/);
+        assert.match(msg.html, /SOD for Laura Cain/);
+        assert.doesNotMatch(msg.subject + msg.html, /GAINSS|psychiatric evaluation/);
+      }
+    }
+    assert.equal(matchRule(appointment({ cpt: '99203' })), null);
+  });
+}
